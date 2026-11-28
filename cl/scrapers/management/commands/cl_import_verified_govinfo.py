@@ -17,6 +17,7 @@ from cl.scrapers.management.commands.cl_prepare_govinfo_filings import (
     DIGEST_1,
     DIGEST_256,
     GOVINFO,
+    JPML_PDF_URL,
     PDF_LIMIT,
     native_document_paths,
 )
@@ -58,7 +59,11 @@ def load_batch(batch):
     filings = []
     for row in rows:
         receipt = row["receipt"]
-        match = PDF_URL.fullmatch(receipt["published_pdf_url"])
+        url = receipt["published_pdf_url"]
+        match = PDF_URL.fullmatch(url)
+        source_court = COURT_ALIASES.get(match["court"], match["court"]) if match else None
+        if JPML_PDF_URL.fullmatch(url):
+            source_court = "jpml"
         docket = receipt["docket_id"]
         document = receipt["document_number"]
         digest = row["sha256"]
@@ -66,8 +71,7 @@ def load_batch(batch):
             type(docket) is not int or docket < 1
             or type(document) is not int or document < 1
             or not re.fullmatch(r"[0-9]+", receipt["pacer_case_id"])
-            or not match
-            or COURT_ALIASES.get(match["court"], match["court"]) != receipt["court_id"]
+            or source_court is None or source_court != receipt["court_id"]
             or not DIGEST_1.fullmatch(receipt["sha1"])
             or not DIGEST_256.fullmatch(digest)
         ):
@@ -113,6 +117,9 @@ def disposition(filing, *, lock=False, known_opinions=()):
     docket = family.get(filing.docket_id)
     if docket is None or not docket.docket_number_raw or not docket.case_name:
         return None, None, "docket_identity_unavailable"
+    if panel := JPML_PDF_URL.fullmatch(filing.published_pdf_url):
+        if f"MDL No. {panel['mdl']}" not in (docket.docket_number, docket.docket_number_raw):
+            return None, None, "docket_identity_unavailable"
     if any(member.blocked for member in family.values()):
         return None, None, "docket_policy_hold"
 

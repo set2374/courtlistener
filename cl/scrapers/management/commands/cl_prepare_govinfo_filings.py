@@ -24,6 +24,10 @@ GOVINFO = "https://www.govinfo.gov"
 COURT_ALIASES = {"azb": "arb", "ca13": "cafc", "caDC": "cadc", "cofc": "uscfc"}
 DISTRICT_DOCKET = re.compile(r"[0-9]+:[0-9]{2}-[a-z]{2,4}-[0-9]+", re.IGNORECASE)
 JPML_PACKAGE_DOCKET = re.compile(r"[0-9]+:[0-9]{2}-F-0*(?P<mdl>[1-9][0-9]*)", re.IGNORECASE)
+JPML_PDF_URL = re.compile(
+    r"https://www\.jpml\.uscourts\.gov/sites/jpml/files/MDL-(?P<mdl>[1-9][0-9]*)-"
+    r"(?:[A-Za-z0-9_.-]|%20)+\.pdf"
+)
 DIGEST_256 = re.compile(r"[a-f0-9]{64}")
 DIGEST_1 = re.compile(r"[a-f0-9]{40}")
 OPINION_FIELDS = (
@@ -110,7 +114,14 @@ def validate_stamp(stamp, cache):
     package = stamp["package"]
     granule = stamp["granule"]
     prefix = f"USCOURTS-{court}-"
-    if not (
+    if stamp.get("publisher") == "jpml-panel":
+        file = JPML_PDF_URL.fullmatch(stamp["pdf"])
+        if (
+            court != "jpml" or not file or package != f"JPML-{file['mdl']}"
+            or granule != f"{package}-{number}" or stamp["docket_number"] != f"MDL No. {file['mdl']}"
+        ):
+            raise ValueError("Receipt has an inconsistent panel publication identity")
+    elif not (
         re.fullmatch(r"[A-Za-z0-9]+", court)
         and re.fullmatch(re.escape(prefix) + r"[A-Za-z0-9_.-]+", package)
         and re.fullmatch(re.escape(package) + r"-[0-9]+", granule)
