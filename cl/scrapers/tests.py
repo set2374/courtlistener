@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock, patch
 
@@ -3255,6 +3256,74 @@ class OpinionSweepControllerTest(SimpleTestCase):
             )
 
         self.assertEqual(module.Site.return_value.parse.await_count, 1)
+
+    def test_archived_register_can_use_native_full_crawl(self):
+        command = cl_scrape_opinions.Command()
+        court = SimpleNamespace(pk="atrc")
+        for site_options, requested, expected in (
+            ({}, False, False),
+            ({}, True, True),
+            ({"recheck_all_published_documents": True}, False, True),
+        ):
+            site = SimpleNamespace(
+                court_id="fixture.atrc",
+                url="https://court.example/orders",
+                hash="fixture",
+                **site_options,
+            )
+            with (
+                self.subTest(site_options=site_options, requested=requested),
+                patch.object(
+                    cl_scrape_opinions.Court.objects, "aget", return_value=court
+                ),
+                patch.object(cl_scrape_opinions, "DupChecker") as checker,
+            ):
+                checker.return_value.abort_by_url_hash.return_value = True
+                async_to_sync(command.scrape_court)(site, requested)
+                checker.assert_called_once_with(court, full_crawl=expected)
+
+    def test_authoritative_register_keeps_full_text_extraction_and_citations(self):
+        command = cl_scrape_opinions.Command()
+        command.get_opinions_content = mock.AsyncMock(return_value=[])
+        opinion = SimpleNamespace(pk=-200)
+        for site_options, extra in (
+            ({}, {}),
+            (
+                {"publisher_metadata_authoritative": True},
+                {"extract_metadata": False},
+            ),
+        ):
+            site = SimpleNamespace(court_id="fixture.atrc", **site_options)
+            with (
+                self.subTest(site_options=site_options),
+                patch.object(
+                    cl_scrape_opinions, "get_child_court", return_value=None
+                ),
+                patch.object(
+                    cl_scrape_opinions,
+                    "make_objects",
+                    return_value=(None, [opinion], None, [], None),
+                ),
+                patch.object(cl_scrape_opinions, "save_everything"),
+                patch.object(
+                    cl_scrape_opinions.extract_opinion_content, "delay"
+                ) as enqueue,
+            ):
+                async_to_sync(command.ingest_a_case)(
+                    {"case_names": "In re 2026-TRC-1"},
+                    None,
+                    True,
+                    site,
+                    None,
+                    SimpleNamespace(id="atrc"),
+                )
+                enqueue.assert_called_once_with(
+                    opinion.pk,
+                    ocr_available=True,
+                    juriscraper_module=site.court_id,
+                    percolate_opinion=True,
+                    **extra,
+                )
 
     def test_source_inventory_uses_native_court_identity(self):
         court = MagicMock(

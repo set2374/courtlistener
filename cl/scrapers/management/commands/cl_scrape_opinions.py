@@ -431,6 +431,9 @@ class Command(ScraperCommand):
         court_str = site.court_id.split(".")[-1].split("_")[0]
         court = await Court.objects.aget(pk=court_str)
 
+        full_crawl = full_crawl or getattr(
+            site, "recheck_all_published_documents", False
+        )
         dup_checker = DupChecker(court, full_crawl=full_crawl)
         if await sync_to_async(dup_checker.abort_by_url_hash)(
             site.url, site.hash
@@ -602,12 +605,19 @@ class Command(ScraperCommand):
             }
         )
 
+        # Some registries provide authoritative docket, name, and filing date.
+        # Still extract full text and citations without re-parsing that metadata.
+        extraction_options = {}
+        if getattr(site, "publisher_metadata_authoritative", False):
+            extraction_options["extract_metadata"] = False
+
         for opinion in opinions:
             await sync_to_async(extract_opinion_content.delay)(
                 opinion.pk,
                 ocr_available=ocr_available,
                 juriscraper_module=site.court_id,
                 percolate_opinion=True,
+                **extraction_options,
             )
 
             logger.info(
