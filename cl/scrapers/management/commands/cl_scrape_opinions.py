@@ -96,6 +96,8 @@ def make_objects(
     item: dict[str, str | Any],
     court: Court,
     opinions_content: list[tuple[dict, bytes, str]],
+    *,
+    resolved_docket: Docket | None = None,
 ) -> tuple[
     Docket,
     list[Opinion],
@@ -126,18 +128,25 @@ def make_objects(
         item["case_names"]
     )
 
-    docket = update_or_create_docket(
-        item["case_names"],
-        case_name_short,
-        court,
-        item.get("docket_numbers", ""),
-        item.get("source") or Docket.SCRAPER,
-        from_harvard=False,
-        blocked=blocked,
-        date_blocked=date_blocked,
-        appeal_from_str=item.get("lower_courts", ""),
-        appeal_from_id=item.get("lower_court_ids", ""),
-    )
+    if resolved_docket is None:
+        docket = update_or_create_docket(
+            item["case_names"],
+            case_name_short,
+            court,
+            item.get("docket_numbers", ""),
+            item.get("source") or Docket.SCRAPER,
+            from_harvard=False,
+            blocked=blocked,
+            date_blocked=date_blocked,
+            appeal_from_str=item.get("lower_courts", ""),
+            appeal_from_id=item.get("lower_court_ids", ""),
+        )
+    else:
+        if not resolved_docket.pk or resolved_docket.court_id != court.pk:
+            raise ValueError("Resolved docket does not belong to the filing court")
+        docket = resolved_docket
+        blocked = docket.blocked
+        date_blocked = docket.date_blocked
     originating_court_info = update_or_create_originating_court_information(
         docket,
         item.get("lower_court_numbers", ""),

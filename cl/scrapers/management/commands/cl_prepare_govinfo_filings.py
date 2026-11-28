@@ -1,0 +1,273 @@
+"""Prepare native intake receipts for verified GovInfo court filings."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from datetime import date, datetime, timezone
+from hashlib import sha1, sha256
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from django.core.management.base import BaseCommand, CommandError
+from django.db import connection, transaction
+from django.db.models import Q
+
+from cl.lib.model_helpers import make_docket_number_core
+from cl.lib.recap_utils import get_bucket_name, get_document_filename
+from cl.search.models import Docket, Opinion
+
+PROOF_VERSION = 1
+PDF_LIMIT = 8_000_000
+GOVINFO = "https://www.govinfo.gov"
+COURT_ALIASES = {"azb": "arb", "ca13": "cafc", "caDC": "cadc", "cofc": "uscfc"}
+DISTRICT_DOCKET = re.compile(r"[0-9]+:[0-9]{2}-[a-z]{2,4}-[0-9]+", re.IGNORECASE)
+DIGEST_256 = re.compile(r"[a-f0-9]{64}")
+DIGEST_1 = re.compile(r"[a-f0-9]{40}")
+OPINION_FIELDS = (
+    "pk", "sha1", "download_url", "local_path", "main_version_id",
+    "cluster__date_filed", "cluster__docket_id", "cluster__blocked",
+)
+
+
+def unique_by_granule(items):
+    by_granule = {item["granule"]: item for item in items}
+    if len(by_granule) != len(items):
+        raise ValueError("Repeated publisher granule")
+    return by_granule
+
+
+def read_window(manifest_path, reconciliation_path, filing_path):
+    manifest_data = manifest_path.read_bytes()
+    digest = sha256(manifest_data).hexdigest()
+    manifest = json.loads(manifest_data)
+    reconciliation = json.loads(reconciliation_path.read_text())
+    filing_data = filing_path.read_bytes()
+    filings = json.loads(filing_data)
+    if reconciliation["source_manifest_sha256"] != digest or filings["source_manifest_sha256"] != digest:
+        raise ValueError("Window and filing evidence have different manifest digests")
+    offers = unique_by_granule(manifest["opinions"])
+    reconciled = unique_by_granule(reconciliation["publications"])
+    stamps = unique_by_granule(filings["results"])
+    if set(offers) != set(reconciled) or not set(stamps) <= set(offers):
+        raise ValueError("Window evidence does not conserve the manifest identities")
+    selected = filings["selected"]
+    if type(selected) is not int or not len(stamps) <= selected <= len(offers):
+        raise ValueError("Filing report selection is inconsistent with the manifest")
+    proof_counts = {
+        "manifest_publications": len(offers),
+        "selected_for_stamp_audit": selected,
+        "missing_stamp_result": len(offers) - len(stamps),
+    }
+    verified = []
+    for granule, stamp in stamps.items():
+        offer = offers[granule]
+        if any(stamp.get(field) != value for field, value in offer.items()):
+            raise ValueError(f"Receipt fields differ from the publisher manifest for {granule}")
+        if stamp["status"] == "stamp_verified":
+            verified.append(stamp)
+    return digest, sha256(filing_data).hexdigest(), reconciled, verified, proof_counts
+
+
+def matching_dockets(court, docket):
+    search = Q(docket_number=docket)
+    # A reassigned case can carry the publisher's original number in the native
+    # raw field. The native core narrows lookup, but does not prove identity.
+    if DISTRICT_DOCKET.fullmatch(docket):
+        core = make_docket_number_core(docket)
+        if core:
+            search |= Q(docket_number_core=core, docket_number_raw=docket)
+    return list(
+        Docket.objects.filter(search, court_id=court)
+        .only("pk", "court_id", "pacer_case_id", "docket_number_raw", "blocked", "case_name")
+        .order_by("pk")[:2]
+    )
+
+
+def native_document_paths(court, case_number, document):
+    bucket = get_bucket_name(court, case_number)
+    filename = get_document_filename(court, case_number, document, 0)
+    zero = get_document_filename(court, case_number, 0, 0)
+    prefix = r"recap/(?:" + re.escape(bucket) + r"/)?"
+    collision = r"(?:_[A-Za-z0-9]+)?\.pdf"
+    exact = prefix + re.escape(filename.removesuffix(".pdf")) + collision
+    any_document = prefix + re.escape(zero.removesuffix("0.0.pdf")) + r"[0-9]+\.[0-9]+" + collision
+    return re.compile(exact), re.compile(any_document)
+
+
+def validate_stamp(stamp, cache):
+    if stamp.get("proof_version") != PROOF_VERSION:
+        raise ValueError("Unsupported filing stamp proof")
+    number = stamp.get("document_number")
+    if type(number) is not int or number <= 0:
+        raise ValueError("Invalid PACER document number")
+    court = stamp["court"]
+    package = stamp["package"]
+    granule = stamp["granule"]
+    prefix = f"USCOURTS-{court}-"
+    if not (
+        re.fullmatch(r"[A-Za-z0-9]+", court)
+        and re.fullmatch(re.escape(prefix) + r"[A-Za-z0-9_.-]+", package)
+        and re.fullmatch(re.escape(package) + r"-[0-9]+", granule)
+        and stamp["pdf"] == f"{GOVINFO}/content/pkg/{package}/pdf/{granule}.pdf"
+        and stamp["docket_number"] == package[len(prefix):].replace("_", ":")
+    ):
+        raise ValueError("Receipt has an inconsistent GovInfo publication identity")
+    filename = stamp.get("pdf_file", "")
+    if not filename.endswith(".pdf") or not DIGEST_256.fullmatch(filename.removesuffix(".pdf")):
+        raise ValueError("Receipt has an invalid cache filename")
+    revision = datetime.fromisoformat(stamp["package_modified_at"])
+    if revision.utcoffset() is None:
+        raise ValueError("Receipt package revision lacks a timezone")
+    revision = revision.astimezone(timezone.utc).isoformat()
+    key = sha256(f"{granule}\n{revision}".encode()).hexdigest()
+    if filename != f"{key}.pdf":
+        raise ValueError("Receipt filename does not match the publisher revision")
+    path = cache / filename
+    if path.is_symlink():
+        raise ValueError("Receipt PDF must be stored in the proof cache")
+    with path.open("rb") as source:
+        pdf = source.read(PDF_LIMIT + 1)
+    if not (
+        len(pdf) <= PDF_LIMIT and pdf.startswith(b"%PDF-")
+        and DIGEST_1.fullmatch(stamp.get("sha1", "")) and sha1(pdf).hexdigest() == stamp["sha1"]
+        and sha256(pdf).hexdigest() == stamp.get("sha256")
+    ):
+        raise ValueError("Receipt PDF bytes disagree with the filing proof")
+
+
+def resolve_filing(stamp, court, repeated):
+    if not court:
+        return {"status": "court_needs_resolution"}
+    dockets = matching_dockets(court, stamp["docket_number"])
+    if len(dockets) != 1:
+        return {"status": "docket_identity_unresolved"}
+    docket = dockets[0]
+    if docket.blocked or not docket.pacer_case_id or not docket.docket_number_raw or not docket.case_name:
+        return {"status": "docket_restricted_or_incomplete"}
+    docket_family = Docket.objects.filter(court_id=court, pacer_case_id=docket.pacer_case_id)
+    if docket_family.filter(blocked=True).exists():
+        return {"status": "docket_restricted_or_incomplete"}
+    family_ids = list(docket_family.values_list("id", flat=True))
+    filed = date.fromisoformat(stamp["filed_date"])
+    direct = list(
+        Opinion.objects.filter(Q(download_url=stamp["pdf"]) | Q(sha1=stamp["sha1"]))
+        .select_related("cluster").only(*OPINION_FIELDS)
+    )
+    if direct:
+        if all(
+            row.main_version_id is None and not row.cluster.blocked and row.cluster.docket_id in family_ids
+            and row.cluster.date_filed == filed for row in direct
+        ):
+            return {"status": "already_held_by_source_or_bytes", "opinion_ids": [row.pk for row in direct]}
+        return {"status": "source_or_digest_identity_conflict"}
+    if repeated:
+        return {"status": "multiple_publisher_granules_for_filing"}
+    exact_path, other_path = native_document_paths(court, docket.pacer_case_id, stamp["document_number"])
+    related = (
+        Opinion.objects.filter(cluster__docket_id__in=family_ids, main_version__isnull=True)
+        .select_related("cluster").only(*OPINION_FIELDS)
+    )
+    providers = [row for row in related if exact_path.fullmatch(row.local_path.name or "")]
+    if providers:
+        if len(providers) == 1 and providers[0].cluster.date_filed == filed and not providers[0].cluster.blocked:
+            return {"status": "already_held_by_pacer_document", "opinion_ids": [providers[0].pk]}
+        return {"status": "provider_document_needs_review"}
+    if any(not other_path.fullmatch(row.local_path.name or "") for row in related.filter(cluster__date_filed=filed)):
+        return {"status": "same_day_opinion_identity_unresolved"}
+    return {
+        "status": "ready_for_native_import",
+        "pdf_file": stamp["pdf_file"],
+        "sha256": stamp["sha256"],
+        "receipt": {
+            "docket_id": docket.pk,
+            "court_id": court,
+            "pacer_case_id": docket.pacer_case_id,
+            "date_filed": filed.isoformat(),
+            "document_number": stamp["document_number"],
+            "published_pdf_url": stamp["pdf"],
+            "sha1": stamp["sha1"],
+        },
+    }
+
+
+def prepare(manifest, reconciliation, filing_report, cache):
+    digest, report_digest, candidates, stamps, proof_counts = read_window(manifest, reconciliation, filing_report)
+
+    def key(stamp):
+        return (
+            stamp["court"], stamp["docket_number"], stamp["filed_date"], stamp["document_number"],
+        )
+
+    frequency = Counter(map(key, stamps))
+    output = []
+    with transaction.atomic(), connection.cursor() as cursor:
+        cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        cursor.execute("SET LOCAL statement_timeout = '12s'")
+        cursor.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+        for stamp in stamps:
+            granule = stamp["granule"]
+            try:
+                validate_stamp(stamp, cache)
+            except (ValueError, OSError) as error:
+                result = {"status": "invalid_filing_proof", "detail": str(error)}
+            else:
+                candidate = candidates[granule]
+                source_court = stamp["court"]
+                if (
+                    candidate["court"] is not None
+                    and candidate["court"] != COURT_ALIASES.get(source_court, source_court)
+                ) or any(candidate[field] != stamp[field] for field in ("docket_number", "filed_date")):
+                    result = {"status": "reconciliation_identity_conflict"}
+                else:
+                    result = resolve_filing(stamp, candidate["court"], frequency[key(stamp)] > 1)
+            output.append({"granule": granule, **result})
+
+    def receipt_key(entry):
+        receipt = entry["receipt"]
+        return (receipt["court_id"], receipt["pacer_case_id"], receipt["document_number"])
+
+    ready = Counter(receipt_key(row) for row in output if "receipt" in row)
+    for row in output:
+        if "receipt" in row and ready[receipt_key(row)] > 1:
+            granule = row["granule"]
+            row.clear()
+            row.update(granule=granule, status="multiple_publisher_granules_for_filing")
+    return {
+        "source_manifest_sha256": digest,
+        "stamp_report_sha256": report_digest,
+        **proof_counts,
+        "compared": len(output),
+        "counts": Counter(row["status"] for row in output),
+        "results": output,
+    }
+
+
+class Command(BaseCommand):
+    help = __doc__
+
+    def add_arguments(self, parser):
+        parser.add_argument("--manifest", required=True, type=Path)
+        parser.add_argument("--reconciliation", required=True, type=Path)
+        parser.add_argument("--filing-report", required=True, type=Path)
+        parser.add_argument("--proof-cache", required=True, type=Path)
+        parser.add_argument("--output", required=True, type=Path)
+
+    def handle(self, *args, **options):
+        try:
+            report = prepare(
+                options["manifest"], options["reconciliation"], options["filing_report"], options["proof_cache"]
+            )
+        except (KeyError, ValueError, OSError) as error:
+            raise CommandError(str(error)) from error
+        destination = options["output"]
+        with NamedTemporaryFile(mode="w", dir=destination.parent, delete=False, encoding="utf-8") as handle:
+            temporary = Path(handle.name)
+            try:
+                json.dump(report, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                temporary.replace(destination)
+            finally:
+                temporary.unlink(missing_ok=True)
