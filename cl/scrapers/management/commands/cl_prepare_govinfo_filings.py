@@ -23,6 +23,7 @@ PDF_LIMIT = 8_000_000
 GOVINFO = "https://www.govinfo.gov"
 COURT_ALIASES = {"azb": "arb", "ca13": "cafc", "caDC": "cadc", "cofc": "uscfc"}
 DISTRICT_DOCKET = re.compile(r"[0-9]+:[0-9]{2}-[a-z]{2,4}-[0-9]+", re.IGNORECASE)
+JPML_PACKAGE_DOCKET = re.compile(r"[0-9]+:[0-9]{2}-F-0*(?P<mdl>[1-9][0-9]*)", re.IGNORECASE)
 DIGEST_256 = re.compile(r"[a-f0-9]{64}")
 DIGEST_1 = re.compile(r"[a-f0-9]{40}")
 OPINION_FIELDS = (
@@ -78,6 +79,9 @@ def matching_dockets(court, docket):
         core = make_docket_number_core(docket)
         if core:
             search |= Q(docket_number_core=core, docket_number_raw=docket)
+    if court == "jpml" and (package := JPML_PACKAGE_DOCKET.fullmatch(docket)):
+        panel_docket = f"MDL No. {package['mdl']}"
+        search = Q(docket_number=panel_docket) | Q(docket_number_raw=panel_docket)
     return list(
         Docket.objects.filter(search, court_id=court)
         .only("pk", "court_id", "pacer_case_id", "docket_number_raw", "blocked", "case_name")
