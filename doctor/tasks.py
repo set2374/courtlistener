@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import re
+import subprocess
 import time
 from collections.abc import ByteString
 from tempfile import NamedTemporaryFile
@@ -173,7 +174,8 @@ def get_page_count(path, extension):
     if extension == "pdf":
         try:
             reader = PdfReader(path)
-            return len(reader.pages)
+            if page_count := len(reader.pages):
+                return page_count
         except (
             OSError,
             ValueError,
@@ -182,11 +184,19 @@ def get_page_count(path, extension):
             AssertionError,
             PdfReadError,
         ):
-            # IOError: File doesn't exist. My bad.
-            # ValueError: Didn't get an int for the page count. Their bad.
-            # TypeError: NumberObject has no attribute '__getitem__'. Ugh.
-            # KeyError, AssertionError: assert xrefstream["/Type"] == "/XRef". WTF?
-            # PdfReadError: Something else. I have no words.
+            pass
+
+        # Some valid originals have page trees pypdf cannot read.
+        try:
+            result = subprocess.run(
+                ["qpdf", "--show-npages", os.path.abspath(path)],
+                capture_output=True,
+                check=True,
+                text=True,
+                timeout=8,
+            )
+            return max(0, int(result.stdout))
+        except (OSError, TypeError, ValueError, subprocess.SubprocessError):
             return 0
 
     elif extension == "wpd":

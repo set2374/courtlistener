@@ -1,0 +1,7 @@
+FROM freelawproject/doctor@sha256:186d3b9e389848f0dd868ed3653122f48d0f40417e5605363e1a6df5cdcbd6f7
+
+ARG LITIGUS_DOCTOR_SOURCE_REVISION
+LABEL org.opencontainers.image.revision=$LITIGUS_DOCTOR_SOURCE_REVISION
+
+COPY doctor/tasks.py /code/doctor/tasks.py
+COPY LICENSE /usr/share/doc/litigus-document-service/LICENSE
