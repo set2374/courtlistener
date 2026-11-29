@@ -16,3 +16,7 @@ Root-Cause Review:
 - Fix strategy: add native scan projection after existing source preferences and use native opinion-field live updates. Refresh exact affected rows through the existing native command. Time-bound and verify raw SQL docket and cluster policy changes, ORM policy changes, and operative source withdrawals before activation.
 - Regression test: the native unit test in cl/search/tests/test_scanned_opinion_projection.py and public-data harness on EX131 verify exact stored content, non-empty original text, encoding and XML boilerplate, blocked cluster and docket, dated holds, missing parents and preserved projection precedence.
 - Blast radius: search projection only. Code and corresponding source reside in the external AGPL engine checkout. Production changes wait for linked policy-refresh proof and the active nightly job to finish.
+
+## Existing-copy refresh
+
+The native task and the docket-only scheduler share one update-only operation in `cl/search/tasks.py`. The generic indexed-document lookup creates its target on a miss, so the scan task uses the opinion document's explicit routed GET and applies a text-only optimistic update. It refreshes already present copies even under a stale route, preserves their vectors and other fields, and never creates a missing child. This constraint also applies when a source-engine ORM save changes a scan field or changes eligibility on a parent record.

@@ -46,6 +46,7 @@ from cl.search.tasks import (
     compute_single_opinion_embeddings,
     es_save_document,
     get_es_doc_id_and_parent_id,
+    refresh_existing_opinion_text,
     remove_document_from_es_index,
     update_children_docs_by_query,
     update_es_document,
@@ -157,17 +158,8 @@ def refresh_scanned_opinion_text(opinions: QuerySet[Opinion]) -> None:
     """Reproject the affected child texts after a parent restriction changes."""
     scanned_ids = opinions.exclude(xml_scan="").values_list("pk", flat=True)
     for opinion_id in scanned_ids.iterator():
-        binding = (Opinion._meta.label, opinion_id)
         transaction.on_commit(
-            partial(
-                update_es_document.delay,
-                OpinionDocument.__name__,
-                ["xml_scan"],
-                binding,
-                binding,
-                {"xml_scan": ["text"]},
-                skip_percolator_request=True,
-            )
+            partial(refresh_existing_opinion_text.delay, opinion_id)
         )
 
 
@@ -194,19 +186,20 @@ def update_es_documents(
     if not changed_fields:
         return
 
-    if es_document is OpinionDocument and {
-        "blocked",
-        "date_blocked",
-        "docket_id",
-    }.intersection(changed_fields):
-        if isinstance(instance, Docket):
-            refresh_scanned_opinion_text(
-                Opinion.objects.filter(cluster__docket_id=instance.pk)
+    if es_document is OpinionDocument:
+        if isinstance(instance, Opinion) and "xml_scan" in changed_fields:
+            transaction.on_commit(
+                partial(refresh_existing_opinion_text.delay, instance.pk)
             )
-        elif isinstance(instance, OpinionCluster):
-            refresh_scanned_opinion_text(
-                Opinion.objects.filter(cluster_id=instance.pk)
-            )
+        if {"blocked", "date_blocked", "docket_id"}.intersection(changed_fields):
+            if isinstance(instance, Docket):
+                refresh_scanned_opinion_text(
+                    Opinion.objects.filter(cluster__docket_id=instance.pk)
+                )
+            elif isinstance(instance, OpinionCluster):
+                refresh_scanned_opinion_text(
+                    Opinion.objects.filter(cluster_id=instance.pk)
+                )
 
     for query, fields_map in mapping_fields.items():
         fields_to_update = get_fields_to_update(changed_fields, fields_map)

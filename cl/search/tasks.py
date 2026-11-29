@@ -691,6 +691,71 @@ def get_doc_from_es(
     return main_doc
 
 
+@app.task(
+    autoretry_for=(ConnectionError, ConflictError, ConnectionTimeout, NotFoundError),
+    max_retries=5,
+    retry_backoff=60,
+    queue=settings.CELERY_ETL_TASK_QUEUE,
+    ignore_result=True,
+)
+def refresh_existing_opinion_text(opinion_id: int) -> int:
+    """Refresh only text on existing copies, including old routed copies."""
+    opinion_query = Opinion.objects.select_related("cluster__docket").filter(
+        pk=opinion_id
+    )
+    opinion = opinion_query.first()
+    if opinion is None:
+        return 0
+
+    doc_id, current_route = get_es_doc_id_and_parent_id(OpinionDocument, opinion)
+    hits = list(
+        OpinionDocument.search()
+        .query("term", cluster_child="opinion")
+        .query("term", id=opinion_id)
+        .source(False)
+        .extra(size=101)
+        .params(allow_partial_search_results=False)
+        .execute()
+    )
+    if len(hits) > 100 or any(
+        hit.meta.id != doc_id or not getattr(hit.meta, "routing", None)
+        for hit in hits
+    ):
+        raise RuntimeError(f"Cannot safely enumerate opinion {opinion_id} index copies")
+
+    routes = {str(hit.meta.routing) for hit in hits}
+    if current_route is not None:
+        # A realtime GET can also find the current copy before search refresh.
+        routes.add(str(current_route))
+    updated_routes = set()
+    for route in sorted(routes):
+        try:
+            document = OpinionDocument.get(id=doc_id, routing=route, source=False)
+        except NotFoundError:
+            continue
+        if document is None:
+            continue
+        # Elasticsearch's source-free GET can omit routing. The routed
+        # request already proved the address of this exact document.
+        stored_route = str(getattr(document.meta, "routing", None) or route)
+        document.meta.routing = stored_route
+        if stored_route in updated_routes:
+            continue
+        # Read eligibility after the versioned GET. Even an unchanged
+        # restriction refresh must advance the ES version to fence stale work.
+        current = opinion_query.first()
+        if current is None:
+            break
+        Document.update(
+            document,
+            text=OpinionDocument().prepare_text(current),
+            detect_noop=False,
+            refresh=settings.ELASTICSEARCH_DSL_AUTO_REFRESH,
+        )
+        updated_routes.add(stored_route)
+    return len(updated_routes)
+
+
 def handle_ubq_retries(
     self: Task,
     exc: (
