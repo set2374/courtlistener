@@ -19,7 +19,8 @@ from cl.lib.recap_utils import get_bucket_name, get_document_filename
 from cl.search.models import Docket, Opinion
 
 PROOF_VERSION = 1
-PDF_LIMIT = 8_000_000
+# Keep the Library's public proof and queue limits aligned with native intake.
+PDF_LIMIT = 40_000_000
 GOVINFO = "https://www.govinfo.gov"
 COURT_ALIASES = {"azb": "arb", "ca13": "cafc", "caDC": "cadc", "cofc": "uscfc"}
 DISTRICT_DOCKET = re.compile(r"[0-9]+:[0-9]{2}-[a-z]{2,4}-[0-9]+", re.IGNORECASE)
