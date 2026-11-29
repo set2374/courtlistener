@@ -1,11 +1,16 @@
+import json
 import signal
 import sys
 import time
 import traceback
 from datetime import date
+from pathlib import Path
+from types import ModuleType
 from typing import Any
 
+import httpx
 from asgiref.sync import async_to_sync, sync_to_async
+from courts_db import find_court_by_id
 from django.core.files.base import ContentFile
 from django.core.management.base import CommandError
 from django.db import transaction
@@ -18,6 +23,7 @@ from sentry_sdk import capture_exception
 from cl import settings
 from cl.lib.command_utils import ScraperCommand, logger
 from cl.lib.crypto import sha1
+from cl.lib.decorators import retry
 from cl.lib.string_utils import trunc
 from cl.people_db.lookup_utils import lookup_judges_by_messy_str
 from cl.scrapers.DupChecker import DupChecker
@@ -51,6 +57,14 @@ die_now = False
 cnt = CaseNameTweaker()
 
 
+class TransientOpinionSourceError(Exception):
+    """An upstream court response that is safe to retry briefly."""
+
+
+TRANSIENT_SOURCE_ERRORS = (httpx.TransportError, TransientOpinionSourceError)
+DELAYED_RETRY_SECONDS = 60
+
+
 def set_ordering_keys(opinions_content: list[tuple[dict]]) -> None:
     """Set a value for Opinion.ordering_key
 
@@ -82,6 +96,8 @@ def make_objects(
     item: dict[str, str | Any],
     court: Court,
     opinions_content: list[tuple[dict, bytes, str]],
+    *,
+    resolved_docket: Docket | None = None,
 ) -> tuple[
     Docket,
     list[Opinion],
@@ -112,18 +128,25 @@ def make_objects(
         item["case_names"]
     )
 
-    docket = update_or_create_docket(
-        item["case_names"],
-        case_name_short,
-        court,
-        item.get("docket_numbers", ""),
-        item.get("source") or Docket.SCRAPER,
-        from_harvard=False,
-        blocked=blocked,
-        date_blocked=date_blocked,
-        appeal_from_str=item.get("lower_courts", ""),
-        appeal_from_id=item.get("lower_court_ids", ""),
-    )
+    if resolved_docket is None:
+        docket = update_or_create_docket(
+            item["case_names"],
+            case_name_short,
+            court,
+            item.get("docket_numbers", ""),
+            item.get("source") or Docket.SCRAPER,
+            from_harvard=False,
+            blocked=blocked,
+            date_blocked=date_blocked,
+            appeal_from_str=item.get("lower_courts", ""),
+            appeal_from_id=item.get("lower_court_ids", ""),
+        )
+    else:
+        if not resolved_docket.pk or resolved_docket.court_id != court.pk:
+            raise ValueError("Resolved docket does not belong to the filing court")
+        docket = resolved_docket
+        blocked = docket.blocked
+        date_blocked = docket.date_blocked
     originating_court_info = update_or_create_originating_court_information(
         docket,
         item.get("lower_court_numbers", ""),
@@ -181,7 +204,13 @@ def make_objects(
             ordering_key=opinion_metadata.get("ordering_key"),
         )
 
-        cf = ContentFile(content)
+        # Encode str content to bytes so the file's reported size is the UTF-8
+        # byte count, not the character count. django-storages sends that size
+        # as x-amz-decoded-content-length on the aws-chunked PUT; for non-ASCII
+        # text (e.g. Westlaw HTML with curly quotes/em-dashes) a character count
+        # is short of the real byte count, and S3 rejects the upload with
+        # 500 InternalError. See #7504.
+        cf = ContentFile(force_bytes(content))
         extension = get_extension(content)
         file_name = trunc(item["case_names"].lower(), 75) + extension
         opinion.file_with_date = cluster.date_filed
@@ -282,6 +311,113 @@ class Command(ScraperCommand):
             default=False,
             help="Disable duplicate aborting.",
         )
+        parser.add_argument(
+            "--source-inventory-json",
+            help=(
+                "Write the native scraper, court, and public-source identity "
+                "inventory to this path; use '-' for stdout."
+            ),
+        )
+        parser.add_argument(
+            "--source-inventory-only",
+            action="store_true",
+            default=False,
+            help="Write the requested source inventory without scraping.",
+        )
+
+    @staticmethod
+    def build_source_inventory(module_strings: list[str]) -> dict[str, Any]:
+        """Return native source identities without fetching publisher data."""
+        sources = []
+        unmatched_courts = []
+        for module_string in module_strings:
+            package, module = module_string.rsplit(".", 1)
+            mod = __import__(
+                f"{package}.{module}", globals(), locals(), [module]
+            )
+            site = mod.Site()
+            source_id = module_string
+            court_id = site.court_id.split(".")[-1].split("_")[0]
+            court = Court.objects.get(id=court_id)
+            court_matches = find_court_by_id(court_id)
+            if not court_matches:
+                unmatched_courts.append(court_id)
+            sources.append(
+                {
+                    "source_id": source_id,
+                    "court_id": court_id,
+                    "enabled": court.has_opinion_scraper,
+                    "court": {
+                        "id": court.id,
+                        "full_name": court.full_name,
+                        "short_name": court.short_name,
+                        "jurisdiction": court.jurisdiction,
+                        "in_use": court.in_use,
+                        "url": court.url,
+                        "start_date": (
+                            court.start_date.isoformat()
+                            if court.start_date
+                            else None
+                        ),
+                        "end_date": (
+                            court.end_date.isoformat()
+                            if court.end_date
+                            else None
+                        ),
+                    },
+                    "scraper": {
+                        "url": getattr(site, "url", None),
+                        "base_url": getattr(site, "base_url", None),
+                        "status": getattr(site, "status", None),
+                    },
+                    "courts_db_matches": [
+                        {
+                            key: match.get(key)
+                            for key in (
+                                "id",
+                                "name",
+                                "location",
+                                "system",
+                                "type",
+                                "level",
+                                "active",
+                                "dates",
+                                "court_url",
+                            )
+                            if key in match
+                        }
+                        for match in court_matches
+                    ],
+                }
+            )
+        return {
+            "schema_version": 1,
+            "inventory_complete": True,
+            "courts_db_reconciliation_complete": not unmatched_courts,
+            "source_count": len(sources),
+            "enabled_source_count": sum(
+                1 for source in sources if source["enabled"]
+            ),
+            "unmatched_court_ids": sorted(set(unmatched_courts)),
+            "sources": sorted(sources, key=lambda source: source["source_id"]),
+        }
+
+    def write_source_inventory(
+        self, module_strings: list[str], output: str
+    ) -> dict[str, Any]:
+        inventory = self.build_source_inventory(module_strings)
+        serialized = json.dumps(inventory, indent=2, sort_keys=True) + "\n"
+        if output == "-":
+            self.stdout.write(serialized, ending="")
+        else:
+            output_path = Path(output)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary_path = output_path.with_suffix(
+                output_path.suffix + ".tmp"
+            )
+            temporary_path.write_text(serialized, encoding="utf-8")
+            temporary_path.replace(output_path)
+        return inventory
 
     async def scrape_court(
         self,
@@ -295,6 +431,9 @@ class Command(ScraperCommand):
         court_str = site.court_id.split(".")[-1].split("_")[0]
         court = await Court.objects.aget(pk=court_str)
 
+        full_crawl = full_crawl or getattr(
+            site, "recheck_all_published_documents", False
+        )
         dup_checker = DupChecker(court, full_crawl=full_crawl)
         if await sync_to_async(dup_checker.abort_by_url_hash)(
             site.url, site.hash
@@ -311,6 +450,7 @@ class Command(ScraperCommand):
         update_site_hash = not full_crawl
 
         added = 0
+        skipped_invalid_documents = 0
         for i, item in enumerate(site):
             try:
                 next_date = site[i + 1]["case_dates"]
@@ -329,6 +469,7 @@ class Command(ScraperCommand):
             except (BadContentError, InvalidDocumentError):
                 # do not update site hash to ensure a retry on the next scrape
                 update_site_hash = False
+                skipped_invalid_documents += 1
 
         # Update the hash if everything finishes properly.
         logger.debug(
@@ -341,6 +482,11 @@ class Command(ScraperCommand):
 
         if update_site_hash:
             await sync_to_async(dup_checker.update_site_hash)(site.hash)
+        if skipped_invalid_documents:
+            raise CommandError(
+                f"{site.court_id}: skipped {skipped_invalid_documents} "
+                "opinion(s) with invalid document content"
+            )
 
     async def get_opinions_content(
         self, case_dict: dict, site, court, dup_checker, next_case_date
@@ -459,12 +605,19 @@ class Command(ScraperCommand):
             }
         )
 
+        # Some registries provide authoritative docket, name, and filing date.
+        # Still extract full text and citations without re-parsing that metadata.
+        extraction_options = {}
+        if getattr(site, "publisher_metadata_authoritative", False):
+            extraction_options["extract_metadata"] = False
+
         for opinion in opinions:
             await sync_to_async(extract_opinion_content.delay)(
                 opinion.pk,
                 ocr_available=ocr_available,
                 juriscraper_module=site.court_id,
                 percolate_opinion=True,
+                **extraction_options,
             )
 
             logger.info(
@@ -473,8 +626,20 @@ class Command(ScraperCommand):
                 item["case_names"].encode(),
             )
 
+    @retry(
+        TRANSIENT_SOURCE_ERRORS,
+        tries=3,
+        delay=5,
+        backoff=2,
+        logger=logger,
+    )
     async def parse_and_scrape_site(self, mod, options: dict):
-        site = await mod.Site(save_response_fn=save_response).parse()
+        try:
+            site = await mod.Site(save_response_fn=save_response).parse()
+        except httpx.HTTPStatusError as exc:
+            if 500 <= exc.response.status_code < 600:
+                raise TransientOpinionSourceError(str(exc)) from exc
+            raise
         await self.scrape_court(site, options["full_crawl"])
 
     def handle(self, *args, **options):
@@ -489,9 +654,21 @@ class Command(ScraperCommand):
         if not len(module_strings):
             raise CommandError("Unable to import module or package. Aborting.")
 
+        inventory_output = options.get("source_inventory_json")
+        if options.get("source_inventory_only") and not inventory_output:
+            raise CommandError(
+                "--source-inventory-only requires --source-inventory-json"
+            )
+        if inventory_output:
+            self.write_source_inventory(module_strings, inventory_output)
+        if options.get("source_inventory_only"):
+            return
+
         logger.info("Starting up the scraper.")
         num_courts = len(module_strings)
         wait = (options["rate"] * 60) / num_courts
+        failed_modules: set[str] = set()
+        transient_failures: list[tuple[str, ModuleType]] = []
         i = 0
         while i < num_courts:
             # this catches SIGTERM, so the code can be killed safely.
@@ -504,15 +681,38 @@ class Command(ScraperCommand):
             mod = __import__(
                 f"{package}.{module}", globals(), locals(), [module]
             )
-            module_string = mod.Site().court_id
-            court_id = module_string.split(".")[-1].split("_")[0]
+            module_string = module_strings[i]
+            court_id = mod.Site().court_id.split(".")[-1].split("_")[0]
             if not Court.objects.get(id=court_id).has_opinion_scraper:
                 logger.info(f"{court_id} is currently disabled.")
                 i += 1
                 continue
+            logger.info("Starting enabled scraper module: %s", module_string)
             try:
                 async_to_sync(self.parse_and_scrape_site)(mod, options)
+            except TRANSIENT_SOURCE_ERRORS as e:
+                if options["daemon"]:
+                    failed_modules.add(module_string)
+                    logger.error(
+                        "Enabled scraper module failed: %s", module_string
+                    )
+                    capture_exception(
+                        e, fingerprint=[module_string, "{{ default }}"]
+                    )
+                    logger.debug(traceback.format_exc())
+                else:
+                    transient_failures.append((module_string, mod))
+                    logger.warning(
+                        "Enabled scraper module queued for delayed retry: "
+                        "%s: %s",
+                        module_string,
+                        e,
+                    )
             except Exception as e:
+                failed_modules.add(module_string)
+                logger.error(
+                    "Enabled scraper module failed: %s", module_string
+                )
                 capture_exception(
                     e, fingerprint=[module_string, "{{ default }}"]
                 )
@@ -532,4 +732,41 @@ class Command(ScraperCommand):
                 i += 1
             time.sleep(wait)
 
+        if transient_failures and not options["daemon"]:
+            logger.info(
+                "Waiting %s seconds before retrying %s transient scraper "
+                "module(s).",
+                DELAYED_RETRY_SECONDS,
+                len(transient_failures),
+            )
+            time.sleep(DELAYED_RETRY_SECONDS)
+            for module_string, mod in transient_failures:
+                logger.info(
+                    "Retrying enabled scraper module after transient "
+                    "failure: %s",
+                    module_string,
+                )
+                try:
+                    async_to_sync(self.parse_and_scrape_site)(mod, options)
+                except Exception as e:
+                    failed_modules.add(module_string)
+                    logger.error(
+                        "Enabled scraper module failed: %s", module_string
+                    )
+                    capture_exception(
+                        e, fingerprint=[module_string, "{{ default }}"]
+                    )
+                    logger.debug(traceback.format_exc())
+                else:
+                    logger.info(
+                        "Enabled scraper module recovered after delayed "
+                        "retry: %s",
+                        module_string,
+                    )
+
         logger.info("The scraper has stopped.")
+        if failed_modules:
+            raise CommandError(
+                f"{len(failed_modules)} enabled scraper module(s) failed: "
+                f"{', '.join(sorted(failed_modules))}"
+            )
