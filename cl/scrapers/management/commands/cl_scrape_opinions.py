@@ -452,7 +452,9 @@ class Command(ScraperCommand):
         resume_originals = getattr(site, "checkpoint_published_originals", False)
         checkpoint = {}
         if resume_originals:
-            checkpoint = await self.published_original_checkpoint(site, court)
+            checkpoint = await sync_to_async(self.published_original_checkpoint)(
+                site, court
+            )
 
         # do not update the site hash on a backscrape or manual full crawl
         update_site_hash = not full_crawl
@@ -531,7 +533,8 @@ class Command(ScraperCommand):
                 "opinion(s) with invalid document content"
             )
 
-    async def published_original_checkpoint(self, site, court):
+    @staticmethod
+    def published_original_checkpoint(site, court):
         """Bind stored originals to all three publisher decision identifiers."""
         expected = {
             item["download_urls"]: (item["docket_numbers"], item["case_dates"])
@@ -555,8 +558,7 @@ class Command(ScraperCommand):
             )
         )
         checkpoint = {}
-        original_exists = sync_to_async(default_storage.exists)
-        async for row in matches.aiterator():
+        for row in matches.iterator(chunk_size=500):
             url, court_id, docket, filed, pk, digest, path, chars = row
             if (
                 url in checkpoint
@@ -564,7 +566,7 @@ class Command(ScraperCommand):
                 or expected[url] != (docket, filed)
                 or len(digest) != 40
                 or not path
-                or not await original_exists(path)
+                or not default_storage.exists(path)
             ):
                 raise CommandError(f"Stored original does not match publisher: {url}")
             checkpoint[url] = pk, digest, chars

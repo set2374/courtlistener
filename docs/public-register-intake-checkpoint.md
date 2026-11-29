@@ -18,3 +18,5 @@ Root-Cause Review:
 - Blast radius: separate source-level opt-in, no additional corpus, schema or provider checkpoint. Restore the prior source and adapter together to roll back.
 
 EX131 verified six scenarios against the production command methods with an isolated model and extraction queue. Existing original files and decision identifiers were checked on resume. A native full crawl can recheck stored body digests.
+
+The first production canary reached the installed Django query iterator, which opened its values-list cursor before crossing into a synchronous thread. The whole bounded checkpoint lookup now runs through the same sync bridge used by native scraper mutations. An isolated EX131 SQLite fixture reproduced the installed iterator failure and exercised the new path through the exact native command, including the join on court, docket and decision date.
