@@ -251,7 +251,12 @@ class Command(BaseCommand):
                     if status in {"created", "official_existing"} and not opinion.plain_text.strip():
                         transaction.on_commit(lambda pk=opinion.pk: current_app.send_task(
                             "cl.scrapers.tasks.extract_opinion_content",
-                            kwargs={"pk": pk, "ocr_available": True, "extract_metadata": False},
+                            kwargs={
+                                "pk": pk,
+                                "ocr_available": True,
+                                "extract_metadata": False,
+                                "assess_pdf_text_density": True,
+                            },
                         ))
             self.stdout.write(json.dumps(result))
             self.stdout.flush()

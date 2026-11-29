@@ -610,6 +610,8 @@ class Command(ScraperCommand):
         extraction_options = {}
         if getattr(site, "publisher_metadata_authoritative", False):
             extraction_options["extract_metadata"] = False
+        if getattr(site, "assess_pdf_text_density", False):
+            extraction_options["assess_pdf_text_density"] = True
 
         for opinion in opinions:
             await sync_to_async(extract_opinion_content.delay)(

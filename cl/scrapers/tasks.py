@@ -133,6 +133,7 @@ def extract_opinion_content(
     ocr_available: bool = False,
     percolate_opinion: bool = False,
     extract_metadata: bool = True,
+    assess_pdf_text_density: bool = False,
 ) -> None:
     """
     Given an opinion PK, we extract it, sniffing its extension, then store its
@@ -170,6 +171,8 @@ def extract_opinion_content(
     order to trigger search alerts.
     :param extract_metadata: Whether to extract and save docket metadata from the
     opinion text. Disable this when the existing docket metadata is authoritative.
+    :param assess_pdf_text_density: Use the extractor's page count when checking
+    publisher PDFs for an incomplete embedded text layer.
     """
 
     opinion = Opinion.objects.get(pk=pk)
@@ -208,14 +211,16 @@ def extract_opinion_content(
         )
         return
 
-    content = response.json()["content"]
-    extracted_by_ocr = response.json()["extracted_by_ocr"]
+    data = response.json()
+    content = data["content"]
+    extracted_by_ocr = data["extracted_by_ocr"]
+    page_count = data.get("page_count") if assess_pdf_text_density else None
     # For PDF documents, if there's no content after the extraction without OCR
     # Let's try to extract using OCR.
     if (
         ocr_available
-        and needs_ocr(content)
         and (local_path_is_pdf or download_url_is_pdf)
+        and needs_ocr(content, page_count=page_count)
     ):
         if force_pdf_type:
             with opinion.local_path.open(mode="rb") as opinion_file:

@@ -66,6 +66,7 @@ from cl.scrapers.management.commands.merge_opinion_versions import (
     passes_length_ratio_check,
 )
 from cl.scrapers.models import AccountSubscription, Scraper, UrlHash
+from cl.scrapers import tasks as scraper_tasks
 from cl.scrapers.tasks import (
     extract_formatted_text_document_base,
     extract_opinion_content,
@@ -563,6 +564,63 @@ class IngestionTest(TestCase):
                 "html/2025/04/25/zelka_h.v.a.c._maintenance_solutions_inc._v._g.m._crisalli__assoc._inc._12.html"
             )
             error_mock.assert_called()
+
+
+class PublishedPdfOcrDensityTest(SimpleTestCase):
+    def test_ocr_density_is_opt_in_and_uses_the_native_page_count(self):
+        complete = "A complete extracted opinion. " * 30
+        sparse = "Small embedded index entry"
+        for name, flag, content, pages, expected_ocr in (
+            ("publisher.pdf", True, sparse, 1, True),
+            ("publisher.pdf", True, complete, 3, False),
+            ("ordinary.pdf", False, sparse, 1, False),
+            ("publisher.txt", True, sparse, 1, False),
+        ):
+            with self.subTest(name=name, flag=flag, pages=pages):
+                opinion = MagicMock(pk=1, id=1, download_url="")
+                opinion.local_path.name = name
+                original = {
+                    "content": content,
+                    "page_count": pages,
+                    "err": "",
+                    "extracted_by_ocr": False,
+                }
+                recognized = {
+                    **original,
+                    "content": complete,
+                    "extracted_by_ocr": True,
+                }
+                extract = mock.AsyncMock(
+                    side_effect=[
+                        httpx.Response(200, json=original),
+                        httpx.Response(200, json=recognized),
+                    ]
+                )
+                with (
+                    patch.object(
+                        scraper_tasks.Opinion.objects, "get", return_value=opinion
+                    ),
+                    patch.object(scraper_tasks, "microservice", extract),
+                    patch.object(scraper_tasks, "set_blocked_status") as save_text,
+                    patch.object(scraper_tasks.find_and_merge_versions, "delay"),
+                    patch.object(
+                        scraper_tasks.find_citations_and_parentheticals_for_opinion_by_pks,
+                        "apply_async",
+                    ),
+                ):
+                    extract_opinion_content(
+                        opinion.pk,
+                        ocr_available=True,
+                        extract_metadata=False,
+                        assess_pdf_text_density=flag,
+                    )
+                self.assertEqual(extract.await_count, 1 + expected_ocr)
+                self.assertEqual(opinion.extracted_by_ocr, expected_ocr)
+                save_text.assert_called_once_with(
+                    opinion,
+                    complete if expected_ocr else content,
+                    name.split(".")[-1],
+                )
 
 
 class ExtractFormattedTextSanitizationTest(TestCase):
