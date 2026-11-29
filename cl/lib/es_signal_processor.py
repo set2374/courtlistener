@@ -4,6 +4,7 @@ from celery.canvas import chain
 from django.conf import settings
 from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist
 from django.db import transaction
+from django.db.models import QuerySet
 from django.db.models.signals import m2m_changed, post_delete, post_save
 from model_utils.tracker import FieldInstanceTracker
 
@@ -152,6 +153,24 @@ def get_fields_to_update(
     return fields_to_update
 
 
+def refresh_scanned_opinion_text(opinions: QuerySet[Opinion]) -> None:
+    """Reproject the affected child texts after a parent restriction changes."""
+    scanned_ids = opinions.exclude(xml_scan="").values_list("pk", flat=True)
+    for opinion_id in scanned_ids.iterator():
+        binding = (Opinion._meta.label, opinion_id)
+        transaction.on_commit(
+            partial(
+                update_es_document.delay,
+                OpinionDocument.__name__,
+                ["xml_scan"],
+                binding,
+                binding,
+                {"xml_scan": ["text"]},
+                skip_percolator_request=True,
+            )
+        )
+
+
 def update_es_documents(
     main_model: ESModelType,
     es_document: ESDocumentClassType,
@@ -174,6 +193,20 @@ def update_es_documents(
     changed_fields = updated_fields(instance, es_document)
     if not changed_fields:
         return
+
+    if es_document is OpinionDocument and {
+        "blocked",
+        "date_blocked",
+        "docket_id",
+    }.intersection(changed_fields):
+        if isinstance(instance, Docket):
+            refresh_scanned_opinion_text(
+                Opinion.objects.filter(cluster__docket_id=instance.pk)
+            )
+        elif isinstance(instance, OpinionCluster):
+            refresh_scanned_opinion_text(
+                Opinion.objects.filter(cluster_id=instance.pk)
+            )
 
     for query, fields_map in mapping_fields.items():
         fields_to_update = get_fields_to_update(changed_fields, fields_map)

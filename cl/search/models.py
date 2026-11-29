@@ -664,6 +664,8 @@ class Docket(AbstractDateTimeModel, DocketSources):
             "date_argued",
             "date_reargued",
             "date_reargument_denied",
+            "blocked",
+            "date_blocked",
         ]
     )
     docket_number_raw_tracker = FieldTracker(fields=["docket_number_raw"])
@@ -2523,6 +2525,8 @@ class OpinionCluster(AbstractDateTimeModel):
             "citation_count",
             "slug",
             "source",
+            "blocked",
+            "date_blocked",
         ]
     )
 
@@ -3251,6 +3255,7 @@ class Opinion(AbstractDateTimeModel):
             "html_columbia",
             "html_lawbox",
             "xml_harvard",
+            "xml_scan",
             "html_anon_2020",
             "html",
             "plain_text",

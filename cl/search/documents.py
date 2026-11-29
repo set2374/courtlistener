@@ -1,3 +1,4 @@
+import re
 from collections.abc import Callable
 from datetime import datetime
 from functools import partial
@@ -2106,8 +2107,21 @@ class OpinionDocument(CSVSerializableDocumentMixin, OpinionBaseDocument):
             )
         elif instance.html:
             return html_decode(strip_tags(instance.html.translate(null_map)))
-        else:
-            return escape(instance.plain_text.translate(null_map))
+
+        # Preserve the established text priority and use the scan only for
+        # public opinion fragments whose ordinary lexical sources are empty.
+        scan = instance.xml_scan.strip() if not instance.plain_text.strip() else ""
+        if re.match(r"<opinion(?:\s|>)", scan) and scan.endswith("</opinion>"):
+            cluster = getattr(instance, "cluster", None)
+            docket = getattr(cluster, "docket", None)
+            if all(
+                parent is not None
+                and parent.blocked is False
+                and parent.date_blocked is None
+                for parent in (cluster, docket)
+            ):
+                return html_decode(strip_tags(scan.translate(null_map)))
+        return escape(instance.plain_text.translate(null_map))
 
     def prepare_cluster_id(self, instance):
         return instance.cluster.pk
