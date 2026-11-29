@@ -12,8 +12,10 @@ import httpx
 from asgiref.sync import async_to_sync, sync_to_async
 from courts_db import find_court_by_id
 from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
 from django.core.management.base import CommandError
 from django.db import transaction
+from django.db.models.functions import Length, Trim
 from django.utils.encoding import force_bytes
 from juriscraper.lib.exceptions import BadContentError, InvalidDocumentError
 from juriscraper.lib.importer import build_module_list
@@ -431,6 +433,7 @@ class Command(ScraperCommand):
         court_str = site.court_id.split(".")[-1].split("_")[0]
         court = await Court.objects.aget(pk=court_str)
 
+        audit_originals = full_crawl
         full_crawl = full_crawl or getattr(
             site, "recheck_all_published_documents", False
         )
@@ -446,12 +449,38 @@ class Command(ScraperCommand):
 
         logger.debug("#%s %s found.", len(site), self.scrape_target_descr)
 
+        resume_originals = getattr(site, "checkpoint_published_originals", False)
+        checkpoint = {}
+        if resume_originals:
+            checkpoint = await self.published_original_checkpoint(site, court)
+
         # do not update the site hash on a backscrape or manual full crawl
         update_site_hash = not full_crawl
 
         added = 0
+        held = 0
+        requeued = 0
         skipped_invalid_documents = 0
         for i, item in enumerate(site):
+            stored = checkpoint.get(item.get("download_urls"))
+            if stored:
+                opinion_id, digest, text_length = stored
+                if audit_originals:
+                    content = await site.download_content(
+                        item["download_urls"], media_root=settings.MEDIA_ROOT
+                    )
+                    if sha1(force_bytes(content)) != digest:
+                        raise CommandError(
+                            "Publisher changed an original at an existing URL: "
+                            f"{item['download_urls']}"
+                        )
+                if not text_length:
+                    await self.queue_opinion_extraction(
+                        opinion_id, site, ocr_available
+                    )
+                    requeued += 1
+                held += 1
+                continue
             try:
                 next_date = site[i + 1]["case_dates"]
             except IndexError:
@@ -479,6 +508,20 @@ class Command(ScraperCommand):
             len(site),
             self.scrape_target_descr,
         )
+        if resume_originals:
+            logger.info(
+                "%s: Publisher originals held=%s added=%s extraction_requeued=%s",
+                site.court_id,
+                held,
+                added,
+                requeued,
+            )
+            if held + added != len(site) and not skipped_invalid_documents:
+                raise CommandError("Publisher original checkpoint did not reconcile")
+            if requeued:
+                raise CommandError(
+                    f"Requeued {requeued} publisher originals pending text extraction"
+                )
 
         if update_site_hash:
             await sync_to_async(dup_checker.update_site_hash)(site.hash)
@@ -487,6 +530,45 @@ class Command(ScraperCommand):
                 f"{site.court_id}: skipped {skipped_invalid_documents} "
                 "opinion(s) with invalid document content"
             )
+
+    async def published_original_checkpoint(self, site, court):
+        """Bind stored originals to all three publisher decision identifiers."""
+        expected = {
+            item["download_urls"]: (item["docket_numbers"], item["case_dates"])
+            for item in site
+            if not item.get("sub_opinions")
+        }
+        if len(expected) != len(site):
+            raise CommandError("Publisher archive requires one distinct PDF per row")
+        matches = (
+            Opinion.objects.filter(download_url__in=expected)
+            .annotate(extraction_chars=Length(Trim("plain_text")))
+            .values_list(
+                "download_url",
+                "cluster__docket__court_id",
+                "cluster__docket__docket_number",
+                "cluster__date_filed",
+                "pk",
+                "sha1",
+                "local_path",
+                "extraction_chars",
+            )
+        )
+        checkpoint = {}
+        original_exists = sync_to_async(default_storage.exists)
+        async for row in matches.aiterator():
+            url, court_id, docket, filed, pk, digest, path, chars = row
+            if (
+                url in checkpoint
+                or court_id != court.pk
+                or expected[url] != (docket, filed)
+                or len(digest) != 40
+                or not path
+                or not await original_exists(path)
+            ):
+                raise CommandError(f"Stored original does not match publisher: {url}")
+            checkpoint[url] = pk, digest, chars
+        return checkpoint
 
     async def get_opinions_content(
         self, case_dict: dict, site, court, dup_checker, next_case_date
@@ -520,14 +602,20 @@ class Command(ScraperCommand):
 
         for metadata, content, sha1_hash in opinions_content:
             if (
-                court.pk == "nev"
-                and case_dict["precedential_statuses"] == "Unpublished"
-            ) or court.pk in ["neb"]:
+                court.pk == "neb"
+                or (
+                    court.pk == "nev"
+                    and case_dict["precedential_statuses"] == "Unpublished"
+                )
+                or getattr(site, "checkpoint_published_originals", False)
+            ):
                 # Nevada's non-precedential cases have different SHA1 sums
                 # every time.
 
                 # Nebraska updates the pdf causing the SHA1 to not match
                 # the opinions in CL causing duplicates. See CL issue #1452
+                # An opted-in archive's distinct document URLs identify its
+                # records independently of equal bytes across separate dockets.
 
                 lookup_params = {
                     "lookup_value": metadata["download_urls"],
@@ -605,6 +693,16 @@ class Command(ScraperCommand):
             }
         )
 
+        for opinion in opinions:
+            await self.queue_opinion_extraction(opinion.pk, site, ocr_available)
+            logger.info(
+                "Successfully added opinion %s: %s",
+                opinion.pk,
+                item["case_names"].encode(),
+            )
+
+    @staticmethod
+    async def queue_opinion_extraction(opinion_id, site, ocr_available):
         # Some registries provide authoritative docket, name, and filing date.
         # Still extract full text and citations without re-parsing that metadata.
         extraction_options = {}
@@ -613,20 +711,13 @@ class Command(ScraperCommand):
         if getattr(site, "assess_pdf_text_density", False):
             extraction_options["assess_pdf_text_density"] = True
 
-        for opinion in opinions:
-            await sync_to_async(extract_opinion_content.delay)(
-                opinion.pk,
-                ocr_available=ocr_available,
-                juriscraper_module=site.court_id,
-                percolate_opinion=True,
-                **extraction_options,
-            )
-
-            logger.info(
-                "Successfully added opinion %s: %s",
-                opinion.pk,
-                item["case_names"].encode(),
-            )
+        await sync_to_async(extract_opinion_content.delay)(
+            opinion_id,
+            ocr_available=ocr_available,
+            juriscraper_module=site.court_id,
+            percolate_opinion=True,
+            **extraction_options,
+        )
 
     @retry(
         TRANSIENT_SOURCE_ERRORS,
