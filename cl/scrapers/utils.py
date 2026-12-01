@@ -383,6 +383,11 @@ def update_or_create_docket(
             court_id=court_id,
         )
 
+    # A public scraper result cannot clear an existing docket restriction.
+    if not from_harvard and docket.blocked:
+        docket_fields["blocked"] = True
+        docket_fields["date_blocked"] = docket.date_blocked or date_blocked
+
     # Update the existing docket with the new values
     docket.add_opinions_source(source)
 

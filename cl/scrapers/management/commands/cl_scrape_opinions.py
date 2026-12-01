@@ -147,8 +147,10 @@ def make_objects(
         if not resolved_docket.pk or resolved_docket.court_id != court.pk:
             raise ValueError("Resolved docket does not belong to the filing court")
         docket = resolved_docket
-        blocked = docket.blocked
-        date_blocked = docket.date_blocked
+
+    # The cluster inherits the applicable restriction from its docket.
+    blocked = docket.blocked
+    date_blocked = docket.date_blocked
     originating_court_info = update_or_create_originating_court_information(
         docket,
         item.get("lower_court_numbers", ""),
