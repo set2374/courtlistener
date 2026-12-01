@@ -453,6 +453,9 @@ class Command(ScraperCommand):
 
         resume_originals = getattr(site, "checkpoint_published_originals", False)
         checkpoint = {}
+        checkpoint_urls = getattr(
+            site, "published_original_checkpoint_urls", None
+        )
         if resume_originals:
             checkpoint = await sync_to_async(self.published_original_checkpoint)(
                 site, court
@@ -462,6 +465,7 @@ class Command(ScraperCommand):
         update_site_hash = not full_crawl
 
         added = 0
+        added_originals = 0
         held = 0
         requeued = 0
         skipped_invalid_documents = 0
@@ -495,11 +499,19 @@ class Command(ScraperCommand):
                     item, next_date, ocr_available, site, dup_checker, court
                 )
                 added += 1
+                if (
+                    checkpoint_urls is None
+                    or item["download_urls"] in checkpoint_urls
+                ):
+                    added_originals += 1
             except ConsecutiveDuplicatesError:
                 break
             except SingleDuplicateError:
                 pass
             except (BadContentError, InvalidDocumentError):
+                logger.warning(
+                    "Invalid publisher document: %s", item["download_urls"]
+                )
                 # do not update site hash to ensure a retry on the next scrape
                 update_site_hash = False
                 skipped_invalid_documents += 1
@@ -517,10 +529,16 @@ class Command(ScraperCommand):
                 "%s: Publisher originals held=%s added=%s extraction_requeued=%s",
                 site.court_id,
                 held,
-                added,
+                added_originals,
                 requeued,
             )
-            if held + added != len(site) and not skipped_invalid_documents:
+            expected_originals = (
+                len(site) if checkpoint_urls is None else len(checkpoint_urls)
+            )
+            if (
+                held + added_originals != expected_originals
+                and not skipped_invalid_documents
+            ):
                 raise CommandError("Publisher original checkpoint did not reconcile")
             if requeued:
                 raise CommandError(
@@ -538,12 +556,20 @@ class Command(ScraperCommand):
     @staticmethod
     def published_original_checkpoint(site, court):
         """Bind stored originals to all three publisher decision identifiers."""
+        urls = getattr(site, "published_original_checkpoint_urls", None)
+        items = [
+            item
+            for item in site
+            if urls is None or item["download_urls"] in urls
+        ]
         expected = {
             item["download_urls"]: (item["docket_numbers"], item["case_dates"])
-            for item in site
+            for item in items
             if not item.get("sub_opinions")
         }
-        if len(expected) != len(site):
+        if len(expected) != len(items) or (
+            urls is not None and expected.keys() != urls
+        ):
             raise CommandError("Publisher archive requires one distinct PDF per row")
         matches = (
             Opinion.objects.filter(download_url__in=expected)
@@ -604,6 +630,9 @@ class Command(ScraperCommand):
                 (sub_opinion, content, sha1(force_bytes(content)))
             )
 
+        checkpoint_urls = getattr(
+            site, "published_original_checkpoint_urls", None
+        )
         for metadata, content, sha1_hash in opinions_content:
             if (
                 court.pk == "neb"
@@ -611,7 +640,13 @@ class Command(ScraperCommand):
                     court.pk == "nev"
                     and case_dict["precedential_statuses"] == "Unpublished"
                 )
-                or getattr(site, "checkpoint_published_originals", False)
+                or (
+                    getattr(site, "checkpoint_published_originals", False)
+                    and (
+                        checkpoint_urls is None
+                        or metadata["download_urls"] in checkpoint_urls
+                    )
+                )
             ):
                 # Nevada's non-precedential cases have different SHA1 sums
                 # every time.
