@@ -12,6 +12,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.core.files.storage import default_storage
 from django.db import connection, transaction
 from juriscraper.OpinionSiteLinear import OpinionSiteLinear
+from juriscraper.lib.utils import clean_attribute
 
 from cl.scrapers.management.commands.cl_import_verified_ohio_orders import (
     check_docket_sequence,
@@ -97,8 +98,10 @@ def check_identity(row):
     if matches:
         opinion = matches[0]
         cluster = opinion.cluster
+        # The native parser cleans the published caption before storing it.
+        caption = clean_attribute("case_names", row["caption"])
         if (len(matches) != 1 or cluster.docket.court_id != "mdtc" or opinion.sha1 != row["sha1"]
-                or cluster.docket.docket_number != row["docket"] or cluster.case_name != row["caption"]
+                or cluster.docket.docket_number != row["docket"] or cluster.case_name != caption
                 or str(cluster.date_filed) != row["date"] or opinion.main_version_id is not None
                 or not opinion.local_path or not default_storage.exists(opinion.local_path.name)
                 or cluster.precedential_status != "Unknown" or not cluster.blocked or not cluster.date_blocked
