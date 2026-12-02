@@ -4,6 +4,12 @@ This management command applies an operator-staged Maryland Tax Court batch thro
 
 Run `python manage.py cl_import_verified_maryland_tax --batch <batch.json> --skip-checks` for read-only preflight. The authorized writer invokes the same command with `--apply` while holding the corpus writer lock. The source-engine process receives public PDFs and a batch manifest only.
 
+## Publisher originals containing rulings from more than one court
+
+The archive publisher and each issuing court have separate identities. An omitted `court_id` means the Maryland Tax Court. An operator-reviewed segment may supply a supported Circuit Court ID, along with the page anchor, original and segment digests, docket, caption and filing date. Use `--reviewed-courts` when the manifest selects a different court. Preflight requires every issuing court to be registered and active. Apply preserves native checkpoints per issuing court and the returned receipt records the selected court for every ruling.
+
+The Frederick County circuit entry is registered by the native `maryland_circuit_court_data.json` fixture. Inspect existing IDs and positions before loading the fixture with the native `loaddata` command under the corpus writer lock. Recheck both the court registry and the issuing court in search before accepting the repair. The court's history and identity are documented by the [Maryland State Archives](https://2016mdmanual.msa.maryland.gov/msa/mdmanual/36loc/fr/html/functions/frjudicial.html) and [Maryland Courts](https://www.mdcourts.gov/circuit/frederick).
+
 Native-Code-First Review:
 - Need: Apply already qualified Maryland Tax Court decisions through a command whose production source and exact inputs can be pinned and reviewed.
 - Search: Checked `cl/scrapers/management/commands/cl_scrape_opinions.py`, `cl/scrapers/management/commands/cl_import_verified_ohio_orders.py`, and installed Juriscraper `site-packages/juriscraper/OpinionSiteLinear.py` and `site-packages/juriscraper/AbstractSite.py` for staged-file support and checkpoint binding.

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from collections import defaultdict
 from datetime import date
 from hashlib import sha1, sha256
 from pathlib import Path
@@ -22,6 +23,8 @@ from cl.search.models import Court, Docket, Opinion, OpinionCluster
 
 HOST = "taxcourt.maryland.gov"
 CATALOG = f"https://{HOST}/Decisions.shtml"
+DEFAULT_COURT = "mdtc"
+REVIEWED_COURTS = (DEFAULT_COURT, "mdcirctctfred")
 MAX_ROWS = 192
 MAX_PDF = 15 * 1024 * 1024
 MAX_BATCH = 64 * 1024 * 1024
@@ -40,7 +43,7 @@ def official_url(url):
     )
 
 
-def load_batch(path):
+def load_batch(path, reviewed_courts=False):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 512_000:
         raise ValueError("Maryland native manifest is not a bounded regular file")
     rows = json.loads(path.read_bytes())
@@ -51,6 +54,12 @@ def load_batch(path):
     for row in rows:
         digest = row["sha256"]
         filed = date.fromisoformat(row["date"])
+        court_id = row.get("court_id", DEFAULT_COURT)
+        if court_id not in REVIEWED_COURTS or (
+            court_id != DEFAULT_COURT and not reviewed_courts
+        ):
+            raise ValueError("Unqualified Maryland issuing court")
+        row["court_id"] = court_id
         if (
             not official_url(row["url"]) or row["url"] in originals
             or filed.isoformat() != row["date"] or filed > date.today()
@@ -77,9 +86,9 @@ class StagedOpinions(OpinionSiteLinear):
     publisher_metadata_authoritative = True
     assess_pdf_text_density = True
 
-    def __init__(self, rows, originals):
+    def __init__(self, court_id, rows, originals):
         super().__init__()
-        self.court_id = "juriscraper.opinions.united_states.state.mdtc"
+        self.court_id = f"juriscraper.opinions.united_states.state.{court_id}"
         self.url = CATALOG
         self.status = "Unknown"
         self.downloader_executed = True
@@ -100,7 +109,7 @@ def check_identity(row):
         cluster = opinion.cluster
         # The native parser cleans the published caption before storing it.
         caption = clean_attribute("case_names", row["caption"])
-        if (len(matches) != 1 or cluster.docket.court_id != "mdtc" or opinion.sha1 != row["sha1"]
+        if (len(matches) != 1 or cluster.docket.court_id != row["court_id"] or opinion.sha1 != row["sha1"]
                 or cluster.docket.docket_number != row["docket"] or cluster.case_name != caption
                 or str(cluster.date_filed) != row["date"] or opinion.main_version_id is not None
                 or not opinion.local_path or not default_storage.exists(opinion.local_path.name)
@@ -108,7 +117,7 @@ def check_identity(row):
                 or not cluster.docket.blocked or not cluster.docket.date_blocked):
             return "existing_identity_conflict", None
         return "exact_existing_index_private", opinion
-    family = list(Docket.objects.filter(court_id="mdtc", docket_number=row["docket"])[:2])
+    family = list(Docket.objects.filter(court_id=row["court_id"], docket_number=row["docket"])[:2])
     if len(family) > 1 or any(not d.blocked or not d.date_blocked for d in family):
         return "docket_policy_conflict", None
     if family and OpinionCluster.objects.filter(docket=family[0], date_filed=row["date"]).exists():
@@ -116,13 +125,20 @@ def check_identity(row):
     return "ready", None
 
 
-async def ingest(rows, originals):
-    site = StagedOpinions(rows, originals)
-    try:
-        await site.parse()
-        await NativeScraper().scrape_court(site, ocr_available=True)
-    finally:
-        await site.request["session"].aclose()
+async def ingest(rows, originals, stderr):
+    by_court = defaultdict(list)
+    for row in rows:
+        by_court[row["court_id"]].append(row)
+    for court_id, group in by_court.items():
+        site = StagedOpinions(court_id, group, originals)
+        try:
+            await site.parse()
+            await NativeScraper().scrape_court(site, ocr_available=True)
+        except CommandError as exc:
+            # Some rows may already be stored or awaiting extraction.
+            stderr.write(str(exc))
+        finally:
+            await site.request["session"].aclose()
 
 
 class Command(BaseCommand):
@@ -131,34 +147,33 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--batch", required=True, type=Path)
         parser.add_argument("--apply", action="store_true")
+        parser.add_argument("--reviewed-courts", action="store_true")
 
     def handle(self, *args, **options):
         try:
-            rows, originals = load_batch(options["batch"])
+            rows, originals = load_batch(options["batch"], options["reviewed_courts"])
             with transaction.atomic(), connection.cursor() as cursor:
                 cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 cursor.execute("SET LOCAL statement_timeout = '25s'")
                 check_docket_sequence()
-                Court.objects.get(pk="mdtc", in_use=True)
+                courts = {row["court_id"] for row in rows}
+                registered = set(Court.objects.filter(pk__in=courts, in_use=True).values_list("pk", flat=True))
+                if courts != registered:
+                    raise ValueError("Maryland batch includes an inactive or unregistered issuing court")
                 before = [check_identity(row) for row in rows]
             applying = options["apply"]
             eligible = [row for row, (status, _) in zip(rows, before, strict=True)
                         if status in {"ready", "exact_existing_index_private"}]
             self.stdout.write(json.dumps({"event": "preflight", "applying": applying, "count": len(rows)}))
             if applying and eligible:
-                try:
-                    asyncio.run(ingest(eligible, originals))
-                except CommandError as exc:
-                    # The native scraper can commit successfully stored rows and
-                    # requeue existing originals before reporting pending text.
-                    self.stderr.write(str(exc))
+                asyncio.run(ingest(eligible, originals, self.stderr))
             for row, (original_status, original_opinion) in zip(rows, before, strict=True):
                 status, opinion = check_identity(row) if applying else (original_status, original_opinion)
                 if applying and status == "ready":
                     status = "native_apply_pending"
                 elif applying and original_status == "ready" and opinion is not None:
                     status = "created"
-                result = {"event": "filing", "status": status, **{k: row[k] for k in ("docket", "date", "url", "sha1")}}
+                result = {"event": "filing", "status": status, **{k: row[k] for k in ("docket", "date", "url", "sha1", "court_id")}}
                 if opinion is not None:
                     result.update(opinion_id=opinion.pk, cluster_id=opinion.cluster_id)
                 self.stdout.write(json.dumps(result))

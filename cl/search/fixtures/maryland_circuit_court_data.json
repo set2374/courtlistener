@@ -1,0 +1,32 @@
+[
+  {
+    "model": "search.court",
+    "pk": "mdcirctct",
+    "fields": {
+      "jurisdiction": "ST",
+      "in_use": false,
+      "full_name": "Maryland Circuit Court",
+      "short_name": "Maryland Circuit Court",
+      "position": 362.7101,
+      "parent_court": null,
+      "url": "https://www.mdcourts.gov/circuit",
+      "start_date": "1851-07-04",
+      "date_modified": "2026-12-02T00:00:00Z"
+    }
+  },
+  {
+    "model": "search.court",
+    "pk": "mdcirctctfred",
+    "fields": {
+      "jurisdiction": "ST",
+      "in_use": true,
+      "full_name": "Circuit Court for Frederick County, Maryland",
+      "short_name": "Circuit Court for Frederick County, Maryland",
+      "position": 362.7102,
+      "parent_court": "mdcirctct",
+      "url": "https://www.mdcourts.gov/circuit/frederick",
+      "start_date": "1851-07-04",
+      "date_modified": "2026-12-02T00:00:00Z"
+    }
+  }
+]
