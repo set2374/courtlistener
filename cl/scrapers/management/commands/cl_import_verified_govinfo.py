@@ -48,6 +48,7 @@ class Filing:
     document_number: int
     published_pdf_url: str
     sha1: str
+    existing_opinion_id: int | None = None
 
     @property
     def identity(self):
@@ -70,6 +71,7 @@ def load_batch(batch):
         docket = receipt["docket_id"]
         document = receipt["document_number"]
         digest = row["sha256"]
+        existing = row.get("existing_opinion_id")
         if (
             type(docket) is not int or docket < 1
             or type(document) is not int or document < 1
@@ -77,9 +79,13 @@ def load_batch(batch):
             or source_court is None or source_court != receipt["court_id"]
             or not DIGEST_1.fullmatch(receipt["sha1"])
             or not DIGEST_256.fullmatch(digest)
+            or existing is not None and (type(existing) is not int or existing < NATIVE_ID_FLOOR)
         ):
             raise ValueError("Filing receipt has an inconsistent public court identity")
-        filing = Filing(**{**receipt, "date_filed": date.fromisoformat(receipt["date_filed"])})
+        filing = Filing(
+            **{**receipt, "date_filed": date.fromisoformat(receipt["date_filed"])},
+            existing_opinion_id=existing,
+        )
         path = batch.parent / f"govinfo-{docket}-{document}.pdf"
         if path.is_symlink() or not path.is_file():
             raise ValueError("Filing PDF must be a regular staged file")
@@ -242,12 +248,22 @@ class Command(BaseCommand):
 
     def apply_batch(self, filings):
         known_opinions = set()
+        held_case_days = set()
         for filing, pdf in filings:
+            case_day = (filing.docket_id, *filing.identity[:2], filing.date_filed)
             with transaction.atomic(), connection.cursor() as cursor:
                 cursor.execute("SET LOCAL statement_timeout = '20s'")
                 cursor.execute("SET LOCAL max_parallel_workers_per_gather = 0")
                 docket, opinion, status = disposition(filing, lock=True, known_opinions=known_opinions)
-                if status == "ready":
+                # Historical proof may corroborate a held row only. A matching
+                # publisher URL alone is insufficient after an edition changes.
+                if filing.existing_opinion_id is not None and (
+                    status != "official_existing" or opinion.pk != filing.existing_opinion_id
+                ):
+                    held_case_days.add(case_day)
+                if case_day in held_case_days:
+                    opinion, status = None, "existing_source_conflict"
+                elif status == "ready":
                     opinion = save_filing(filing, docket, pdf)
                     status = "created"
                 result = {
@@ -259,7 +275,10 @@ class Command(BaseCommand):
                 if opinion is not None:
                     known_opinions.add(opinion.pk)
                     result.update(opinion_id=opinion.pk, cluster_id=opinion.cluster_id)
-                    if status in {"created", "official_existing"} and not opinion.plain_text.strip():
+                    if (
+                        filing.existing_opinion_id is None and status in {"created", "official_existing"}
+                        and not opinion.plain_text.strip()
+                    ):
                         transaction.on_commit(lambda pk=opinion.pk: current_app.send_task(
                             "cl.scrapers.tasks.extract_opinion_content",
                             kwargs={

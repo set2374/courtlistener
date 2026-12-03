@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import date, datetime, timezone
 from hashlib import sha1, sha256
 from pathlib import Path
@@ -191,21 +191,78 @@ def resolve_filing(stamp, court, repeated):
             return {"status": "already_held_by_pacer_document", "opinion_ids": [providers[0].pk]}
         return {"status": "provider_document_needs_review"}
     if any(not other_path.fullmatch(row.local_path.name or "") for row in related.filter(cluster__date_filed=filed)):
-        return {"status": "same_day_opinion_identity_unresolved"}
+        return intake_receipt(stamp, court, docket, "same_day_opinion_identity_unresolved")
+    return intake_receipt(stamp, court, docket, "ready_for_native_import")
+
+
+def intake_receipt(stamp, court, docket, status):
     return {
-        "status": "ready_for_native_import",
+        "status": status,
         "pdf_file": stamp["pdf_file"],
         "sha256": stamp["sha256"],
         "receipt": {
             "docket_id": docket.pk,
             "court_id": court,
             "pacer_case_id": docket.pacer_case_id,
-            "date_filed": filed.isoformat(),
+            "date_filed": date.fromisoformat(stamp["filed_date"]).isoformat(),
             "document_number": stamp["document_number"],
             "published_pdf_url": stamp["pdf"],
             "sha1": stamp["sha1"],
         },
     }
+
+
+def qualify_same_day_filings(groups):
+    # The importer also uses this module's publisher validation functions.
+    from cl.scrapers.management.commands.cl_import_verified_govinfo import (
+        BATCH_LIMIT,
+        Filing,
+        disposition,
+    )
+
+    for (court, docket_number, filed), group in groups.items():
+        if not any(r["status"] == "same_day_opinion_identity_unresolved" for _, r in group):
+            continue
+        witnesses = [
+            (stamp, result) for stamp, result in group
+            if result["status"] == "already_held_by_source_or_bytes" and len(result["opinion_ids"]) == 1
+        ]
+        if not witnesses or len(witnesses) >= BATCH_LIMIT:
+            continue
+        dockets = matching_dockets(court, docket_number)
+        if len(dockets) != 1:
+            continue
+        docket = dockets[0]
+        if not re.fullmatch(r"[0-9]+", docket.pacer_case_id or ""):
+            continue
+        day = date.fromisoformat(filed)
+        known = set()
+        bindings = {}
+        for stamp, result in witnesses:
+            proof = intake_receipt(stamp, court, docket, "official_existing_batch_witness")
+            filing = Filing(**{**proof["receipt"], "date_filed": day})
+            matched, incumbent, status = disposition(filing)
+            if status == "official_existing" and incumbent.pk == result["opinion_ids"][0]:
+                if matched.pk != docket.pk or incumbent.pk in known:
+                    break
+                known.add(incumbent.pk)
+                bindings[stamp["granule"]] = (proof, result)
+        else:
+            if not known:
+                continue
+            admitted = False
+            for stamp, result in group:
+                if result["status"] != "same_day_opinion_identity_unresolved":
+                    continue
+                proof = intake_receipt(stamp, court, docket, "ready_for_native_import")
+                filing = Filing(**{**proof["receipt"], "date_filed": day})
+                matched, _, status = disposition(filing, known_opinions=known)
+                if status == "ready" and matched.pk == docket.pk:
+                    result.update(proof, required_siblings=sorted(bindings))
+                    admitted = True
+            if admitted:
+                for proof, result in bindings.values():
+                    result.update(proof)
 
 
 def prepare(manifest, reconciliation, filing_report, cache):
@@ -218,6 +275,7 @@ def prepare(manifest, reconciliation, filing_report, cache):
 
     frequency = Counter(map(key, stamps))
     output = []
+    groups = defaultdict(list)
     with transaction.atomic(), connection.cursor() as cursor:
         cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         cursor.execute("SET LOCAL statement_timeout = '12s'")
@@ -237,8 +295,16 @@ def prepare(manifest, reconciliation, filing_report, cache):
                 ) or any(candidate[field] != stamp[field] for field in ("docket_number", "filed_date")):
                     result = {"status": "reconciliation_identity_conflict"}
                 else:
-                    result = resolve_filing(stamp, candidate["court"], frequency[key(stamp)] > 1)
-            output.append({"granule": granule, **result})
+                    repeated = frequency[key(stamp)] > 1
+                    result = resolve_filing(stamp, candidate["court"], repeated)
+                    if not repeated and result["status"] in {
+                        "already_held_by_source_or_bytes", "same_day_opinion_identity_unresolved",
+                    }:
+                        scope = candidate["court"], stamp["docket_number"], stamp["filed_date"]
+                        groups[scope].append((stamp, result))
+            result["granule"] = granule
+            output.append(result)
+        qualify_same_day_filings(groups)
 
     def receipt_key(entry):
         receipt = entry["receipt"]
