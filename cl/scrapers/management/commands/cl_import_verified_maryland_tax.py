@@ -4,9 +4,11 @@ import asyncio
 import json
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import date
 from hashlib import sha1, sha256
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
 
 from django.core.management.base import BaseCommand, CommandError
@@ -43,39 +45,52 @@ def official_url(url):
     )
 
 
-def load_batch(path, reviewed_courts=False):
+class TaxDecisionSource(NamedTuple):
+    name: str
+    catalogue_url: str
+    default_court: str
+    reviewed_courts: tuple[str, ...]
+    official_url: Callable[[str], bool]
+
+
+MARYLAND = TaxDecisionSource(
+    "Maryland", CATALOG, DEFAULT_COURT, REVIEWED_COURTS, official_url
+)
+
+
+def load_batch(path, reviewed_courts=False, *, source=MARYLAND):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 512_000:
-        raise ValueError("Maryland native manifest is not a bounded regular file")
+        raise ValueError(f"{source.name} native manifest is not a bounded regular file")
     rows = json.loads(path.read_bytes())
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ROWS:
-        raise ValueError("Maryland native manifest has an invalid filing count")
+        raise ValueError(f"{source.name} native manifest has an invalid filing count")
     originals = {}
     total = 0
     for row in rows:
         digest = row["sha256"]
         filed = date.fromisoformat(row["date"])
-        court_id = row.get("court_id", DEFAULT_COURT)
-        if court_id not in REVIEWED_COURTS or (
-            court_id != DEFAULT_COURT and not reviewed_courts
+        court_id = row.get("court_id", source.default_court)
+        if court_id not in source.reviewed_courts or (
+            court_id != source.default_court and not reviewed_courts
         ):
-            raise ValueError("Unqualified Maryland issuing court")
+            raise ValueError(f"Unqualified {source.name} issuing court")
         row["court_id"] = court_id
         if (
-            not official_url(row["url"]) or row["url"] in originals
+            not source.official_url(row["url"]) or row["url"] in originals
             or filed.isoformat() != row["date"] or filed > date.today()
             or not 1 <= len(row["docket"]) <= 200 or not 1 <= len(row["caption"]) <= 500
             or not (row["docket"] + row["caption"]).isprintable() or not DIGEST.fullmatch(digest)
         ):
-            raise ValueError("Unqualified Maryland native filing identity")
+            raise ValueError(f"Unqualified {source.name} native filing identity")
         original = path.parent / f"{digest}.pdf"
         if original.is_symlink() or not original.is_file():
-            raise ValueError("Missing Maryland native filing original")
+            raise ValueError(f"Missing {source.name} native filing original")
         with original.open("rb") as handle:
             data = handle.read(MAX_PDF + 1)
         total += len(data)
         if (len(data) > MAX_PDF or total > MAX_BATCH or not data.startswith(b"%PDF-")
                 or sha1(data).hexdigest() != row["sha1"] or sha256(data).hexdigest() != digest):
-            raise ValueError("Maryland native filing digest disagrees with qualified original")
+            raise ValueError(f"{source.name} native filing digest disagrees with qualified original")
         originals[row["url"]] = data
     return rows, originals
 
@@ -86,10 +101,10 @@ class StagedOpinions(OpinionSiteLinear):
     publisher_metadata_authoritative = True
     assess_pdf_text_density = True
 
-    def __init__(self, court_id, rows, originals):
+    def __init__(self, court_id, rows, originals, *, source=MARYLAND):
         super().__init__()
         self.court_id = f"juriscraper.opinions.united_states.state.{court_id}"
-        self.url = CATALOG
+        self.url = source.catalogue_url
         self.status = "Unknown"
         self.downloader_executed = True
         self.cases = [{"url": r["url"], "date": r["date"], "name": r["caption"], "docket": r["docket"]} for r in rows]
@@ -125,12 +140,12 @@ def check_identity(row):
     return "ready", None
 
 
-async def ingest(rows, originals, stderr):
+async def ingest(rows, originals, stderr, *, source=MARYLAND):
     by_court = defaultdict(list)
     for row in rows:
         by_court[row["court_id"]].append(row)
     for court_id, group in by_court.items():
-        site = StagedOpinions(court_id, group, originals)
+        site = StagedOpinions(court_id, group, originals, source=source)
         try:
             await site.parse()
             await NativeScraper().scrape_court(site, ocr_available=True)
@@ -143,15 +158,19 @@ async def ingest(rows, originals, stderr):
 
 class Command(BaseCommand):
     help = __doc__
+    source = MARYLAND
 
     def add_arguments(self, parser):
         parser.add_argument("--batch", required=True, type=Path)
         parser.add_argument("--apply", action="store_true")
-        parser.add_argument("--reviewed-courts", action="store_true")
+        if len(self.source.reviewed_courts) > 1:
+            parser.add_argument("--reviewed-courts", action="store_true")
 
     def handle(self, *args, **options):
         try:
-            rows, originals = load_batch(options["batch"], options["reviewed_courts"])
+            rows, originals = load_batch(
+                options["batch"], options.get("reviewed_courts", False), source=self.source
+            )
             with transaction.atomic(), connection.cursor() as cursor:
                 cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 cursor.execute("SET LOCAL statement_timeout = '25s'")
@@ -159,14 +178,14 @@ class Command(BaseCommand):
                 courts = {row["court_id"] for row in rows}
                 registered = set(Court.objects.filter(pk__in=courts, in_use=True).values_list("pk", flat=True))
                 if courts != registered:
-                    raise ValueError("Maryland batch includes an inactive or unregistered issuing court")
+                    raise ValueError(f"{self.source.name} batch includes an inactive or unregistered issuing court")
                 before = [check_identity(row) for row in rows]
             applying = options["apply"]
             eligible = [row for row, (status, _) in zip(rows, before, strict=True)
                         if status in {"ready", "exact_existing_index_private"}]
             self.stdout.write(json.dumps({"event": "preflight", "applying": applying, "count": len(rows)}))
             if applying and eligible:
-                asyncio.run(ingest(eligible, originals, self.stderr))
+                asyncio.run(ingest(eligible, originals, self.stderr, source=self.source))
             for row, (original_status, original_opinion) in zip(rows, before, strict=True):
                 status, opinion = check_identity(row) if applying else (original_status, original_opinion)
                 if applying and status == "ready":
