@@ -1,0 +1,146 @@
+"""Apply verified Board and Appeals Review Panel originals through the native scraper."""
+
+import asyncio
+import json
+from collections import Counter
+from pathlib import Path
+import re
+from urllib.parse import unquote, urlsplit
+
+from django.core.files.storage import default_storage
+from django.core.management.base import BaseCommand, CommandError
+from django.db import connection, transaction
+from juriscraper.lib.utils import clean_attribute
+
+from cl.scrapers.management.commands.cl_import_verified_maryland_tax import (
+    StagedOpinions,
+    TaxDecisionSource,
+    load_batch,
+)
+from cl.scrapers.management.commands.cl_import_verified_ohio_orders import (
+    check_docket_sequence,
+)
+from cl.scrapers.management.commands.cl_scrape_opinions import Command as NativeScraper
+from cl.search.models import Court, Docket, Opinion, OpinionCluster, PRECEDENTIAL_STATUS
+
+CATALOGUE = "https://www.uspto.gov/patents/ptab/precedential-informative-decisions"
+PDF_PATH = re.compile(
+    r"/(?:sites/default/files/documents|(?:sites/default/files/)?ip/boards/bpai/decisions/(?:prec|inform))/"
+    r"[^/\\?#\x00-\x1f]+[.]pdf",
+    re.I,
+)
+ISSUERS = {"Patent Trial and Appeal Board", "Appeals Review Panel"}
+STATUSES = {
+    "Precedential": PRECEDENTIAL_STATUS.PUBLISHED,
+    "Informative": PRECEDENTIAL_STATUS.UNPUBLISHED,
+}
+
+
+def board_pdf(url):
+    parts = urlsplit(url)
+    return (
+        parts.scheme == "https" and parts.netloc == "www.uspto.gov"
+        and not parts.query and not parts.fragment
+        and PDF_PATH.fullmatch(unquote(parts.path)) is not None
+    )
+
+
+PTAB = TaxDecisionSource("PTAB", CATALOGUE, "ptab", ("ptab",), board_pdf)
+
+
+class BoardOriginals(StagedOpinions):
+    def __init__(self, rows, originals):
+        super().__init__("ptab", rows, originals, source=PTAB)
+        for case, row in zip(self.cases, rows, strict=True):
+            case["status"] = STATUSES[row["designation"]]
+
+    def _get_blocked_statuses(self):
+        return [False] * len(self.cases)
+
+
+async def ingest(rows, originals):
+    site = BoardOriginals(rows, originals)
+    try:
+        await site.parse()
+        await NativeScraper().scrape_court(site, ocr_available=True)
+    finally:
+        await site.request["session"].aclose()
+
+
+def identity(row):
+    originals = list(Opinion.objects.filter(download_url=row["url"]).select_related("cluster__docket")[:2])
+    if originals:
+        opinion = originals[0]
+        cluster = opinion.cluster
+        docket = cluster.docket
+        exact = (
+            len(originals) == 1 and docket.court_id == "ptab" and docket.docket_number == row["docket"]
+            and cluster.date_filed.isoformat() == row["date"] and opinion.sha1 == row["sha1"]
+            and cluster.case_name == clean_attribute("case_names", row["caption"])
+            and opinion.main_version_id is None
+            and opinion.local_path and default_storage.exists(opinion.local_path.name)
+            and docket.blocked is False and docket.date_blocked is None
+            and cluster.blocked == (cluster.date_blocked is not None)
+        )
+        if not exact:
+            return "existing_identity_conflict", None
+        if cluster.precedential_status != STATUSES[row["designation"]]:
+            return "designation_changed", None
+        return "exact_existing", opinion
+
+    if Opinion.objects.filter(sha1=row["sha1"]).exists():
+        return "existing_identity_conflict", None
+    family = list(Docket.objects.filter(court_id="ptab", docket_number=row["docket"])[:2])
+    if len(family) > 1 or any(d.blocked is not False or d.date_blocked for d in family):
+        return "docket_policy_conflict", None
+    if family and OpinionCluster.objects.filter(docket=family[0], date_filed=row["date"]).exists():
+        return "unidentified_same_day_opinion", None
+    return "ready", None
+
+
+class Command(BaseCommand):
+    help = __doc__
+
+    def add_arguments(self, parser):
+        parser.add_argument("--batch", required=True, type=Path)
+        parser.add_argument("--apply", action="store_true")
+
+    def handle(self, *args, **options):
+        try:
+            rows, originals = load_batch(options["batch"], source=PTAB)
+            for row in rows:
+                if row["issuer"] not in ISSUERS or row["designation"] not in STATUSES:
+                    raise ValueError("Unqualified PTAB issuer or designation")
+            dates = Counter((row["docket"], row["date"]) for row in rows)
+            if any(count > 1 for count in dates.values()):
+                raise ValueError("PTAB batch contains distinct documents on the same docket and date")
+
+            with transaction.atomic(), connection.cursor() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                cursor.execute("SET LOCAL statement_timeout = '25s'")
+                check_docket_sequence()
+                Court.objects.get(pk="ptab", in_use=True)
+                before = [identity(row) for row in rows]
+
+            applying = options["apply"]
+            approved = [row for row, (status, _) in zip(rows, before, strict=True) if status == "ready"]
+            self.stdout.write(json.dumps({"event": "preflight", "applying": applying, "count": len(rows)}))
+            if applying and approved:
+                asyncio.run(ingest(approved, originals))
+
+            for row, previous in zip(rows, before, strict=True):
+                status, opinion = previous
+                if applying and status == "ready":
+                    status, opinion = identity(row)
+                    if status == "ready":
+                        status = "native_apply_pending"
+                    elif status == "exact_existing":
+                        status = "created"
+                result = {"event": "filing", "status": status, **{
+                    key: row[key] for key in ("court_id", "docket", "date", "url", "sha1", "issuer", "designation")
+                }}
+                if opinion is not None:
+                    result.update(opinion_id=opinion.pk, cluster_id=opinion.cluster_id)
+                self.stdout.write(json.dumps(result))
+        except (KeyError, TypeError, ValueError, OSError, Court.DoesNotExist) as exc:
+            raise CommandError(str(exc)) from exc
