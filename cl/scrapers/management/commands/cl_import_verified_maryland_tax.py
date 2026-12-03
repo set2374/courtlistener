@@ -51,6 +51,7 @@ class TaxDecisionSource(NamedTuple):
     default_court: str
     reviewed_courts: tuple[str, ...]
     official_url: Callable[[str], bool]
+    max_docket_length: int = 200
 
 
 MARYLAND = TaxDecisionSource(
@@ -78,7 +79,8 @@ def load_batch(path, reviewed_courts=False, *, source=MARYLAND):
         if (
             not source.official_url(row["url"]) or row["url"] in originals
             or filed.isoformat() != row["date"] or filed > date.today()
-            or not 1 <= len(row["docket"]) <= 200 or not 1 <= len(row["caption"]) <= 500
+            or not 1 <= len(row["docket"]) <= source.max_docket_length
+            or not 1 <= len(row["caption"]) <= 500
             or not (row["docket"] + row["caption"]).isprintable() or not DIGEST.fullmatch(digest)
         ):
             raise ValueError(f"Unqualified {source.name} native filing identity")
