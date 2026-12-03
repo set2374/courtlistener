@@ -28,5 +28,6 @@ def official_url(url):
 class Command(VerifiedTaxDecisionCommand):
     help = __doc__
     source = TaxDecisionSource(
-        "Massachusetts", CATALOGUE, COURT, (COURT,), official_url, max_docket_length=640
+        "Massachusetts", CATALOGUE, COURT, (COURT,), official_url,
+        max_docket_length=640, original_formats=("pdf", "doc", "docx"),
     )

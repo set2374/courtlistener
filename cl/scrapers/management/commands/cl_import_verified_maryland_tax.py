@@ -21,6 +21,7 @@ from cl.scrapers.management.commands.cl_import_verified_ohio_orders import (
     check_docket_sequence,
 )
 from cl.scrapers.management.commands.cl_scrape_opinions import Command as NativeScraper
+from cl.scrapers.utils import get_extension
 from cl.search.models import Court, Docket, Opinion, OpinionCluster
 
 HOST = "taxcourt.maryland.gov"
@@ -52,6 +53,7 @@ class TaxDecisionSource(NamedTuple):
     reviewed_courts: tuple[str, ...]
     official_url: Callable[[str], bool]
     max_docket_length: int = 200
+    original_formats: tuple[str, ...] = ("pdf",)
 
 
 MARYLAND = TaxDecisionSource(
@@ -84,15 +86,24 @@ def load_batch(path, reviewed_courts=False, *, source=MARYLAND):
             or not (row["docket"] + row["caption"]).isprintable() or not DIGEST.fullmatch(digest)
         ):
             raise ValueError(f"Unqualified {source.name} native filing identity")
-        original = path.parent / f"{digest}.pdf"
+        original_format = row.get("original_format", "pdf")
+        if original_format not in source.original_formats:
+            raise ValueError(f"Unsupported {source.name} publishing format")
+        original = path.parent / f"{digest}.{original_format}"
         if original.is_symlink() or not original.is_file():
             raise ValueError(f"Missing {source.name} native filing original")
         with original.open("rb") as handle:
             data = handle.read(MAX_PDF + 1)
         total += len(data)
-        if (len(data) > MAX_PDF or total > MAX_BATCH or not data.startswith(b"%PDF-")
+        if (len(data) > MAX_PDF or total > MAX_BATCH
                 or sha1(data).hexdigest() != row["sha1"] or sha256(data).hexdigest() != digest):
             raise ValueError(f"{source.name} native filing digest disagrees with qualified original")
+        matches_format = (
+            data.startswith(b"%PDF-") if original_format == "pdf"
+            else get_extension(data) == f".{original_format}"
+        )
+        if not matches_format:
+            raise ValueError(f"{source.name} native filing format disagrees with qualified original")
         originals[row["url"]] = data
     return rows, originals
 
@@ -130,6 +141,7 @@ def check_identity(row):
                 or cluster.docket.docket_number != row["docket"] or cluster.case_name != caption
                 or str(cluster.date_filed) != row["date"] or opinion.main_version_id is not None
                 or not opinion.local_path or not default_storage.exists(opinion.local_path.name)
+                or ("original_format" in row and Path(opinion.local_path.name).suffix.lower() != f".{row['original_format']}")
                 or cluster.precedential_status != "Unknown" or not cluster.blocked or not cluster.date_blocked
                 or not cluster.docket.blocked or not cluster.docket.date_blocked):
             return "existing_identity_conflict", None
