@@ -3,6 +3,8 @@
 import asyncio
 import json
 from collections import Counter
+from datetime import date
+from itertools import groupby
 from pathlib import Path
 import re
 from urllib.parse import unquote, urlsplit
@@ -29,7 +31,11 @@ PDF_PATH = re.compile(
     r"[^/\\?#\x00-\x1f]+[.]pdf",
     re.I,
 )
-ISSUERS = {"Patent Trial and Appeal Board", "Appeals Review Panel"}
+ISSUERS = {
+    "ptab": {"Patent Trial and Appeal Board", "Appeals Review Panel"},
+    "bpai": {"Board of Patent Appeals and Interferences"},
+}
+PTAB_START = date(2012, 9, 16)
 STATUSES = {
     "Precedential": PRECEDENTIAL_STATUS.PUBLISHED,
     "Informative": PRECEDENTIAL_STATUS.UNPUBLISHED,
@@ -45,12 +51,12 @@ def board_pdf(url):
     )
 
 
-PTAB = TaxDecisionSource("PTAB", CATALOGUE, "ptab", ("ptab",), board_pdf)
+PTAB = TaxDecisionSource("PTAB", CATALOGUE, "ptab", ("ptab", "bpai"), board_pdf)
 
 
 class BoardOriginals(StagedOpinions):
-    def __init__(self, rows, originals):
-        super().__init__("ptab", rows, originals, source=PTAB)
+    def __init__(self, court_id, rows, originals):
+        super().__init__(court_id, rows, originals, source=PTAB)
         for case, row in zip(self.cases, rows, strict=True):
             case["status"] = STATUSES[row["designation"]]
 
@@ -59,12 +65,16 @@ class BoardOriginals(StagedOpinions):
 
 
 async def ingest(rows, originals):
-    site = BoardOriginals(rows, originals)
-    try:
-        await site.parse()
-        await NativeScraper().scrape_court(site, ocr_available=True)
-    finally:
-        await site.request["session"].aclose()
+    def court_id(row):
+        return row["court_id"]
+
+    for court, grouped in groupby(sorted(rows, key=court_id), key=court_id):
+        site = BoardOriginals(court, list(grouped), originals)
+        try:
+            await site.parse()
+            await NativeScraper().scrape_court(site, ocr_available=True)
+        finally:
+            await site.request["session"].aclose()
 
 
 def identity(row):
@@ -74,7 +84,7 @@ def identity(row):
         cluster = opinion.cluster
         docket = cluster.docket
         exact = (
-            len(originals) == 1 and docket.court_id == "ptab" and docket.docket_number == row["docket"]
+            len(originals) == 1 and docket.court_id == row["court_id"] and docket.docket_number == row["docket"]
             and cluster.date_filed.isoformat() == row["date"] and opinion.sha1 == row["sha1"]
             and cluster.case_name == clean_attribute("case_names", row["caption"])
             and opinion.main_version_id is None
@@ -90,7 +100,7 @@ def identity(row):
 
     if Opinion.objects.filter(sha1=row["sha1"]).exists():
         return "existing_identity_conflict", None
-    family = list(Docket.objects.filter(court_id="ptab", docket_number=row["docket"])[:2])
+    family = list(Docket.objects.filter(court_id=row["court_id"], docket_number=row["docket"])[:2])
     if len(family) > 1 or any(d.blocked is not False or d.date_blocked for d in family):
         return "docket_policy_conflict", None
     if family and OpinionCluster.objects.filter(docket=family[0], date_filed=row["date"]).exists():
@@ -104,14 +114,17 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--batch", required=True, type=Path)
         parser.add_argument("--apply", action="store_true")
+        parser.add_argument("--reviewed-courts", action="store_true")
 
     def handle(self, *args, **options):
         try:
-            rows, originals = load_batch(options["batch"], source=PTAB)
+            rows, originals = load_batch(options["batch"], reviewed_courts=options["reviewed_courts"], source=PTAB)
             for row in rows:
-                if row["issuer"] not in ISSUERS or row["designation"] not in STATUSES:
+                court = row["court_id"]
+                if (row["issuer"] not in ISSUERS[court] or row["designation"] not in STATUSES
+                        or (court == "bpai" and date.fromisoformat(row["date"]) >= PTAB_START)):
                     raise ValueError("Unqualified PTAB issuer or designation")
-            dates = Counter((row["docket"], row["date"]) for row in rows)
+            dates = Counter((row["court_id"], row["docket"], row["date"]) for row in rows)
             if any(count > 1 for count in dates.values()):
                 raise ValueError("PTAB batch contains distinct documents on the same docket and date")
 
@@ -119,7 +132,8 @@ class Command(BaseCommand):
                 cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 cursor.execute("SET LOCAL statement_timeout = '25s'")
                 check_docket_sequence()
-                Court.objects.get(pk="ptab", in_use=True)
+                for court in {row["court_id"] for row in rows}:
+                    Court.objects.get(pk=court, in_use=(court == "ptab"))
                 before = [identity(row) for row in rows]
 
             applying = options["apply"]
