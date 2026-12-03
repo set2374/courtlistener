@@ -29,7 +29,9 @@ from cl.search.cluster_sources import ClusterSources
 from cl.search.models import Docket, Opinion
 
 NATIVE_ID_FLOOR = 1_500_000_000
-BATCH_LIMIT = 6
+STANDARD_BATCH_LIMIT = 6
+BATCH_LIMIT = 24
+BATCH_PDF_LIMIT = STANDARD_BATCH_LIMIT * PDF_LIMIT
 PDF_URL = re.compile(
     re.escape(GOVINFO) + r"/content/pkg/"
     r"(?P<package>USCOURTS-(?P<court>[A-Za-z0-9]+)-[A-Za-z0-9_.-]+)/"
@@ -57,6 +59,7 @@ def load_batch(batch):
     if not isinstance(rows, list) or not 1 <= len(rows) <= BATCH_LIMIT:
         raise ValueError(f"Expected a batch of 1 to {BATCH_LIMIT} verified filings")
     filings = []
+    pdf_bytes = 0
     for row in rows:
         receipt = row["receipt"]
         url = receipt["published_pdf_url"]
@@ -80,14 +83,22 @@ def load_batch(batch):
         path = batch.parent / f"govinfo-{docket}-{document}.pdf"
         if path.is_symlink() or not path.is_file():
             raise ValueError("Filing PDF must be a regular staged file")
+        remaining = BATCH_PDF_LIMIT - pdf_bytes
         with path.open("rb") as handle:
-            pdf = handle.read(PDF_LIMIT + 1)
+            pdf = handle.read(min(PDF_LIMIT, remaining) + 1)
+        pdf_bytes += len(pdf)
+        if pdf_bytes > BATCH_PDF_LIMIT:
+            raise ValueError("Verified filing batch exceeds its aggregate PDF byte limit")
         if not (
             len(pdf) <= PDF_LIMIT and pdf.startswith(b"%PDF-")
             and sha1(pdf).hexdigest() == filing.sha1 and sha256(pdf).hexdigest() == digest
         ):
             raise ValueError(f"Official PDF failed receipt verification for {filing.identity}")
         filings.append((filing, pdf))
+    if len(filings) > STANDARD_BATCH_LIMIT:
+        case_days = {(filing.docket_id, *filing.identity[:2], filing.date_filed) for filing, _ in filings}
+        if len(case_days) != 1:
+            raise ValueError("An expanded filing batch must contain only one docket and filing date")
     for key in ("identity", "published_pdf_url", "sha1"):
         if len({getattr(filing, key) for filing, _ in filings}) != len(filings):
             raise ValueError(f"Batch repeats a filing {key}")
