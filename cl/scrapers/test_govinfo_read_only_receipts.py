@@ -14,6 +14,28 @@ from cl.scrapers.management.commands import cl_prepare_govinfo_filings as prepar
 
 
 class ReadOnlyReceiptTest(TestCase):
+    def test_tenth_circuit_candidates_preserve_exact_forms_and_reject_collision(self):
+        for court, docket, short in (
+            ("ca10", "26-03222", "26-3222"),
+            ("ca10", "26-3222", None),
+            ("ca10", "26-00000", None),
+            ("ca10", "26-03222-A", None),
+            ("ca4", "26-03222", None),
+        ):
+            with self.subTest(court=court, docket=docket), patch.object(prepare.Docket.objects, "filter") as query:
+                candidates = query.return_value.only.return_value.order_by.return_value
+                candidates.__getitem__.return_value = [object(), object()]
+                self.assertEqual(
+                    prepare.resolve_filing({"docket_number": docket}, court, repeated=False),
+                    {"status": "docket_identity_unresolved"},
+                )
+                [conditions] = query.call_args.args
+                self.assertEqual(query.call_args.kwargs, {"court_id": court})
+                expected = [("docket_number", docket)]
+                if short:
+                    expected.append(("docket_number", short))
+                self.assertEqual(conditions.children, expected)
+
     def test_nebraska_bankruptcy_short_docket_is_scoped_to_the_native_court(self):
         for court, docket, short in (
             ("nebraskab", "8:25-bk-81134", "25-81134"),

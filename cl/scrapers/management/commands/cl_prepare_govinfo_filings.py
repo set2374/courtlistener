@@ -25,6 +25,7 @@ PDF_LIMIT = 40_000_000
 GOVINFO = "https://www.govinfo.gov"
 COURT_ALIASES = {**pacer_to_cl_ids, "ca13": "cafc", "caDC": "cadc"}
 DISTRICT_DOCKET = re.compile(r"[0-9]+:[0-9]{2}-[a-z]{2,4}-[0-9]+", re.IGNORECASE)
+TENTH_CIRCUIT_PADDED_DOCKET = re.compile(r"(?P<year>[0-9]{2})-0+(?P<serial>[1-9][0-9]{0,4})")
 NEBRASKA_BANKRUPTCY_DOCKET = re.compile(
     r"[48]:(?P<year>[0-9]{2})-(?:bk|ap)-(?P<serial>[0-9]{5})"
 )
@@ -89,6 +90,8 @@ def matching_dockets(court, docket):
         if core:
             search |= Q(docket_number_core=core, docket_number_raw=docket)
     if court == "nebraskab" and (number := NEBRASKA_BANKRUPTCY_DOCKET.fullmatch(docket)):
+        search |= Q(docket_number=f"{number['year']}-{number['serial']}")
+    if court == "ca10" and (number := TENTH_CIRCUIT_PADDED_DOCKET.fullmatch(docket)):
         search |= Q(docket_number=f"{number['year']}-{number['serial']}")
     if court == "jpml" and (package := JPML_PACKAGE_DOCKET.fullmatch(docket)):
         panel_docket = f"MDL No. {package['mdl']}"
