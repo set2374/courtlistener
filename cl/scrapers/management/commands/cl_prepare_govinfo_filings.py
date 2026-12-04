@@ -20,6 +20,7 @@ from cl.lib.recap_utils import get_bucket_name, get_document_filename
 from cl.search.models import Docket, Opinion
 
 PROOF_VERSION = 1
+COURT_ORDER_ATTACHMENT = "court_order_attachment_verified"
 # Keep the Library's public proof and queue limits aligned with native intake.
 PDF_LIMIT = 40_000_000
 GOVINFO = "https://www.govinfo.gov"
@@ -78,7 +79,7 @@ def read_window(manifest_path, reconciliation_path, filing_path):
         offer = offers[granule]
         if any(stamp.get(field) != value for field, value in offer.items()):
             raise ValueError(f"Receipt fields differ from the publisher manifest for {granule}")
-        if stamp["status"] == "stamp_verified":
+        if verified_stamp(stamp):
             verified.append(stamp)
     return digest, sha256(filing_data).hexdigest(), reconciled, verified, proof_counts
 
@@ -129,9 +130,9 @@ def tenth_circuit_provider_docket(court, docket_number, *, lock=False):
     return docket
 
 
-def native_document_paths(court, case_number, document):
+def native_document_paths(court, case_number, document, attachment=0):
     bucket = get_bucket_name(court, case_number)
-    filename = get_document_filename(court, case_number, document, 0)
+    filename = get_document_filename(court, case_number, document, attachment)
     zero = get_document_filename(court, case_number, 0, 0)
     prefix = r"recap/(?:" + re.escape(bucket) + r"/)?"
     collision = r"(?:_[A-Za-z0-9]+)?\.pdf"
@@ -140,8 +141,18 @@ def native_document_paths(court, case_number, document):
     return re.compile(exact), re.compile(any_document)
 
 
+def verified_stamp(stamp):
+    if stamp["status"] == "stamp_verified":
+        return stamp.get("attachment_number") is None
+    attachment, pages = stamp.get("attachment_number"), stamp.get("attachment_order_pages")
+    return (
+        stamp["status"] == COURT_ORDER_ATTACHMENT and stamp.get("court") == "ca10"
+        and type(attachment) is int and attachment > 0 and type(pages) is int and pages > 0
+    )
+
+
 def validate_stamp(stamp, cache):
-    if stamp.get("proof_version") != PROOF_VERSION:
+    if stamp.get("proof_version") != PROOF_VERSION or not verified_stamp(stamp):
         raise ValueError("Unsupported filing stamp proof")
     number = stamp.get("document_number")
     if type(number) is not int or number <= 0:
@@ -240,7 +251,9 @@ def resolve_filing(stamp, court, repeated):
         if related.filter(cluster__date_filed=filed).exists():
             return {"status": "same_day_opinion_identity_unresolved"}
         return intake_receipt(stamp, court, docket, "ready_for_native_import")
-    exact_path, other_path = native_document_paths(court, docket.pacer_case_id, stamp["document_number"])
+    exact_path, other_path = native_document_paths(
+        court, docket.pacer_case_id, stamp["document_number"], stamp.get("attachment_number", 0),
+    )
     providers = [row for row in related if exact_path.fullmatch(row.local_path.name or "")]
     if providers:
         if len(providers) == 1 and providers[0].cluster.date_filed == filed and not providers[0].cluster.blocked:
@@ -262,6 +275,7 @@ def intake_receipt(stamp, court, docket, status):
             "pacer_case_id": docket.pacer_case_id or None,
             "date_filed": date.fromisoformat(stamp["filed_date"]).isoformat(),
             "document_number": stamp["document_number"],
+            **({"attachment_number": stamp["attachment_number"]} if stamp.get("attachment_number") else {}),
             "published_pdf_url": stamp["pdf"],
             "sha1": stamp["sha1"],
         },
@@ -327,6 +341,7 @@ def prepare(manifest, reconciliation, filing_report, cache):
     def key(stamp):
         return (
             stamp["court"], stamp["docket_number"], stamp["filed_date"], stamp["document_number"],
+            stamp.get("attachment_number", 0),
         )
 
     frequency = Counter(map(key, stamps))
@@ -364,7 +379,10 @@ def prepare(manifest, reconciliation, filing_report, cache):
 
     def receipt_key(entry):
         receipt = entry["receipt"]
-        return (receipt["court_id"], receipt["pacer_case_id"] or receipt["docket_id"], receipt["document_number"])
+        return (
+            receipt["court_id"], receipt["pacer_case_id"] or receipt["docket_id"],
+            receipt["document_number"], receipt.get("attachment_number", 0),
+        )
 
     ready = Counter(receipt_key(row) for row in output if "receipt" in row)
     for row in output:

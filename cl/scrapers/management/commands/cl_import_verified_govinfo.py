@@ -51,10 +51,11 @@ class Filing:
     published_pdf_url: str
     sha1: str
     existing_opinion_id: int | None = None
+    attachment_number: int = 0
 
     @property
     def identity(self):
-        return self.court_id, self.pacer_case_id or self.docket_id, self.document_number
+        return self.court_id, self.pacer_case_id or self.docket_id, self.document_number, self.attachment_number
 
 
 def load_batch(batch):
@@ -72,16 +73,21 @@ def load_batch(batch):
             source_court = "jpml"
         docket = receipt["docket_id"]
         document = receipt["document_number"]
+        attachment = receipt.get("attachment_number", 0)
         pacer_case_id = receipt["pacer_case_id"]
-        docket_binding = (
-            pacer_case_id is None and match and source_court == "ca10"
+        tenth_circuit_docket = (
+            match and source_court == "ca10"
             and TENTH_CIRCUIT_DOCKET.fullmatch(match["package"].removeprefix("USCOURTS-ca10-"))
         )
+        docket_binding = pacer_case_id is None and tenth_circuit_docket
         digest = row["sha256"]
         existing = row.get("existing_opinion_id")
         if (
             type(docket) is not int or docket < 1
             or type(document) is not int or document < 1
+            or "attachment_number" in receipt and (
+                not tenth_circuit_docket or type(attachment) is not int or attachment < 1
+            )
             or not (docket_binding or isinstance(pacer_case_id, str) and re.fullmatch(r"[0-9]+", pacer_case_id))
             or source_court is None or source_court != receipt["court_id"]
             or not DIGEST_1.fullmatch(receipt["sha1"])
@@ -93,7 +99,8 @@ def load_batch(batch):
             **{**receipt, "date_filed": date.fromisoformat(receipt["date_filed"])},
             existing_opinion_id=existing,
         )
-        path = batch.parent / f"govinfo-{docket}-{document}.pdf"
+        suffix = f"-{attachment}" if attachment else ""
+        path = batch.parent / f"govinfo-{docket}-{document}{suffix}.pdf"
         if path.is_symlink() or not path.is_file():
             raise ValueError("Filing PDF must be a regular staged file")
         remaining = BATCH_PDF_LIMIT - pdf_bytes
@@ -165,7 +172,9 @@ def disposition(filing, *, lock=False, known_opinions=()):
 
     exact_path = other_document_path = None
     if pacer_case_id:
-        exact_path, other_document_path = native_document_paths(filing.court_id, pacer_case_id, filing.document_number)
+        exact_path, other_document_path = native_document_paths(
+            filing.court_id, pacer_case_id, filing.document_number, filing.attachment_number,
+        )
     direct = Q(download_url=filing.published_pdf_url) | Q(sha1=filing.sha1)
     opinions = Opinion.objects.select_related("cluster")
     if lock:
@@ -298,6 +307,8 @@ class Command(BaseCommand):
                     "court_id": filing.court_id, "date_filed": filing.date_filed.isoformat(),
                     "published_pdf_url": filing.published_pdf_url,
                 }
+                if filing.attachment_number:
+                    result["attachment_number"] = filing.attachment_number
                 if opinion is not None:
                     known_opinions.add(opinion.pk)
                     result.update(opinion_id=opinion.pk, cluster_id=opinion.cluster_id)

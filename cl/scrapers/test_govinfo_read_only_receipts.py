@@ -15,6 +15,54 @@ from cl.scrapers.management.commands import cl_prepare_govinfo_filings as prepar
 
 
 class ReadOnlyReceiptTest(TestCase):
+    def test_main_and_attachment_have_distinct_native_paths(self):
+        main_path, family = prepare.native_document_paths("ca10", "12345", 15)
+        attachment_path, _ = prepare.native_document_paths("ca10", "12345", 15, 1)
+        parent = "recap/gov.uscourts.ca10.12345.15.0.pdf"
+        attachment = "recap/gov.uscourts.ca10.12345.15.1.pdf"
+        self.assertTrue(main_path.fullmatch(parent))
+        self.assertFalse(main_path.fullmatch(attachment))
+        self.assertTrue(attachment_path.fullmatch(attachment))
+        self.assertFalse(attachment_path.fullmatch(parent))
+        self.assertTrue(family.fullmatch(parent) and family.fullmatch(attachment))
+
+    def test_numbered_native_receipts_preserve_main_and_attachment_in_the_same_batch(self):
+        pdf = b"%PDF-synthetic"
+        receipt = {
+            "docket_id": 99, "court_id": "ca10", "pacer_case_id": None,
+            "date_filed": "2026-11-30", "document_number": 15,
+            "published_pdf_url": self.docket_bound_filing().published_pdf_url,
+            "sha1": sha1(pdf).hexdigest(),
+        }
+        attachment = b"%PDF-synthetic separate order"
+        numbered = {
+            **receipt, "attachment_number": 1, "sha1": sha1(attachment).hexdigest(),
+            "published_pdf_url": receipt["published_pdf_url"].replace("-0.pdf", "-1.pdf"),
+        }
+        with TemporaryDirectory() as directory:
+            batch = Path(directory) / "batch.json"
+            (batch.parent / "govinfo-99-15.pdf").write_bytes(pdf)
+            (batch.parent / "govinfo-99-15-1.pdf").write_bytes(attachment)
+            rows = [{"receipt": receipt, "sha256": sha256(pdf).hexdigest()},
+                    {"receipt": numbered, "sha256": sha256(attachment).hexdigest()}]
+            batch.write_text(json.dumps(rows))
+            filings = intake.load_batch(batch)
+            self.assertEqual([filing.identity for filing, _ in filings], [
+                ("ca10", 99, 15, 0), ("ca10", 99, 15, 1),
+            ])
+            for invalid in (0, True, -1):
+                numbered["attachment_number"] = invalid
+                batch.write_text(json.dumps(rows))
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "inconsistent public court identity"):
+                    intake.load_batch(batch)
+            numbered.update(
+                attachment_number=1, court_id="ca4", pacer_case_id="101",
+                published_pdf_url=numbered["published_pdf_url"].replace("USCOURTS-ca10", "USCOURTS-ca4"),
+            )
+            batch.write_text(json.dumps(rows))
+            with self.assertRaisesRegex(ValueError, "inconsistent public court identity"):
+                intake.load_batch(batch)
+
     def docket_bound_filing(self):
         return replace(
             self.filing(15), court_id="ca10", pacer_case_id=None,
