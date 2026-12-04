@@ -56,6 +56,60 @@ class ReadOnlyReceiptTest(TestCase):
             ((filing, _),) = intake.load_batch(batch)
             self.assertEqual(filing.court_id, "nebraskab")
 
+    def test_exact_index_private_match_requires_current_public_original(self):
+        stamp = {
+            "docket_number": "1:26-cv-00999",
+            "filed_date": "2026-12-02",
+            "pdf": "https://www.govinfo.gov/synthetic.pdf",
+            "sha1": "a" * 40,
+        }
+        docket = SimpleNamespace(blocked=False, pacer_case_id="100", docket_number_raw="1:26-cv-00999",
+                                 case_name="Synthetic case")
+        exact_cluster = dict(blocked=True, date_blocked=date(2026, 12, 3), docket_id=99,
+                             date_filed=date(2026, 12, 2))
+        exact_opinion = dict(pk=101, main_version_id=None, plain_text="Verified",
+                             download_url=stamp["pdf"], sha1=stamp["sha1"])
+        cases = (
+            ({}, {}, False, False, "already_held_index_private"),
+            ({"blocked": False}, {}, False, False, "already_held_by_source_or_bytes"),
+            ({"date_blocked": None}, {}, False, False, "source_or_digest_identity_conflict"),
+            ({"date_filed": date(2026, 12, 1)}, {}, False, False, "source_or_digest_identity_conflict"),
+            ({"docket_id": 98}, {}, False, False, "source_or_digest_identity_conflict"),
+            ({}, {"main_version_id": 100}, False, False, "source_or_digest_identity_conflict"),
+            ({}, {"sha1": "b" * 40}, False, False, "source_or_digest_identity_conflict"),
+            ({}, {"download_url": "different.pdf"}, False, False, "source_or_digest_identity_conflict"),
+            ({}, {"plain_text": "   "}, False, False, "source_or_digest_identity_conflict"),
+            ({}, {}, True, False, "source_or_digest_identity_conflict"),
+            ({}, {}, False, True, "docket_restricted_or_incomplete"),
+        )
+        for cluster, opinion, duplicate, blocked_family, expected in cases:
+            with self.subTest(cluster=cluster, opinion=opinion, duplicate=duplicate, blocked_family=blocked_family):
+                row = SimpleNamespace(**{**exact_opinion, **opinion},
+                                      cluster=SimpleNamespace(**{**exact_cluster, **cluster}))
+                with (
+                    patch.object(prepare, "matching_dockets", return_value=[docket]),
+                    patch.object(prepare.Docket.objects, "filter") as family,
+                    patch.object(prepare.Opinion.objects, "filter") as candidates,
+                ):
+                    family.return_value.filter.return_value.exists.return_value = blocked_family
+                    family.return_value.values_list.return_value = [99]
+                    candidates.return_value.select_related.return_value.only.return_value = [row] * (1 + duplicate)
+                    receipt = prepare.resolve_filing(stamp, "caed", repeated=False)
+                    self.assertEqual(receipt["status"], expected)
+                    self.assertNotIn("receipt", receipt)
+
+    def test_index_private_match_cannot_witness_same_day_import(self):
+        court, docket_number, filed = "caed", "1:26-cv-00999", date(2026, 12, 2)
+        candidate = {"status": "same_day_opinion_identity_unresolved"}
+        groups = {(court, docket_number, filed): [
+            ({}, {"status": "already_held_index_private", "opinion_ids": [101]}),
+            ({}, candidate),
+        ]}
+        with patch.object(prepare, "matching_dockets") as match:
+            prepare.qualify_same_day_filings(groups)
+        match.assert_not_called()
+        self.assertEqual(candidate["status"], "same_day_opinion_identity_unresolved")
+
     def filing(self, document, existing=None):
         return intake.Filing(
             docket_id=99,

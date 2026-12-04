@@ -175,7 +175,7 @@ def resolve_filing(stamp, court, repeated):
     filed = date.fromisoformat(stamp["filed_date"])
     direct = list(
         Opinion.objects.filter(Q(download_url=stamp["pdf"]) | Q(sha1=stamp["sha1"]))
-        .select_related("cluster").only(*OPINION_FIELDS)
+        .select_related("cluster").only(*OPINION_FIELDS, "cluster__date_blocked")
     )
     if direct:
         if all(
@@ -183,6 +183,17 @@ def resolve_filing(stamp, court, repeated):
             and row.cluster.date_filed == filed for row in direct
         ):
             return {"status": "already_held_by_source_or_bytes", "opinion_ids": [row.pk for row in direct]}
+        if len(direct) == 1:
+            row = direct[0]
+            if (
+                row.cluster.blocked and row.cluster.date_blocked is not None
+                and row.main_version_id is None and row.cluster.docket_id in family_ids
+                and row.cluster.date_filed == filed
+                and row.download_url == stamp["pdf"] and row.sha1 == stamp["sha1"]
+                and (row.plain_text or "").strip()
+            ):
+                # Preserve index privacy and exclude this receipt from write witnesses.
+                return {"status": "already_held_index_private", "opinion_ids": [row.pk]}
         return {"status": "source_or_digest_identity_conflict"}
     if repeated:
         return {"status": "multiple_publisher_granules_for_filing"}
