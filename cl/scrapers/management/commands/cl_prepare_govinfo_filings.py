@@ -15,6 +15,7 @@ from django.db import connection, transaction
 from django.db.models import Q
 
 from cl.lib.model_helpers import make_docket_number_core
+from cl.lib.pacer import pacer_to_cl_ids
 from cl.lib.recap_utils import get_bucket_name, get_document_filename
 from cl.search.models import Docket, Opinion
 
@@ -22,8 +23,11 @@ PROOF_VERSION = 1
 # Keep the Library's public proof and queue limits aligned with native intake.
 PDF_LIMIT = 40_000_000
 GOVINFO = "https://www.govinfo.gov"
-COURT_ALIASES = {"azb": "arb", "ca13": "cafc", "caDC": "cadc", "cofc": "uscfc"}
+COURT_ALIASES = {**pacer_to_cl_ids, "ca13": "cafc", "caDC": "cadc"}
 DISTRICT_DOCKET = re.compile(r"[0-9]+:[0-9]{2}-[a-z]{2,4}-[0-9]+", re.IGNORECASE)
+NEBRASKA_BANKRUPTCY_DOCKET = re.compile(
+    r"[48]:(?P<year>[0-9]{2})-(?:bk|ap)-(?P<serial>[0-9]{5})"
+)
 JPML_PACKAGE_DOCKET = re.compile(r"[0-9]+:[0-9]{2}-F-0*(?P<mdl>[1-9][0-9]*)", re.IGNORECASE)
 JPML_PDF_URL = re.compile(
     r"https://www\.jpml\.uscourts\.gov/sites/jpml/files/MDL-(?P<mdl>[1-9][0-9]*)-"
@@ -84,6 +88,8 @@ def matching_dockets(court, docket):
         core = make_docket_number_core(docket)
         if core:
             search |= Q(docket_number_core=core, docket_number_raw=docket)
+    if court == "nebraskab" and (number := NEBRASKA_BANKRUPTCY_DOCKET.fullmatch(docket)):
+        search |= Q(docket_number=f"{number['year']}-{number['serial']}")
     if court == "jpml" and (package := JPML_PACKAGE_DOCKET.fullmatch(docket)):
         panel_docket = f"MDL No. {package['mdl']}"
         search = Q(docket_number=panel_docket) | Q(docket_number_raw=panel_docket)

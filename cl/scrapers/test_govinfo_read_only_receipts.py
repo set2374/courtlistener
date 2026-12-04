@@ -1,15 +1,61 @@
 from contextlib import nullcontext
 from datetime import date
+from hashlib import sha1, sha256
 from io import StringIO
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 from cl.scrapers.management.commands import cl_import_verified_govinfo as intake
+from cl.scrapers.management.commands import cl_prepare_govinfo_filings as prepare
 
 
 class ReadOnlyReceiptTest(TestCase):
+    def test_nebraska_bankruptcy_short_docket_is_scoped_to_the_native_court(self):
+        for court, docket, short in (
+            ("nebraskab", "8:25-bk-81134", "25-81134"),
+            ("nebraskab", "4:25-ap-04006", "25-04006"),
+            ("ned", "8:25-bk-81134", None),
+        ):
+            with self.subTest(court=court, docket=docket), patch.object(prepare.Docket.objects, "filter") as query:
+                prepare.matching_dockets(court, docket)
+                [conditions] = query.call_args.args
+                self.assertIn(("docket_number", docket), conditions.children)
+                self.assertEqual(query.call_args.kwargs, {"court_id": court})
+                if short:
+                    self.assertIn(("docket_number", short), conditions.children)
+                else:
+                    self.assertEqual(
+                        [child for child in conditions.children if isinstance(child, tuple) and child[0] == "docket_number"],
+                        [("docket_number", docket)],
+                    )
+
+    def test_nebraska_publisher_pdf_cannot_bind_to_the_state_court(self):
+        pdf = b"%PDF-synthetic"
+        receipt = {
+            "docket_id": 99, "court_id": "neb", "pacer_case_id": "100",
+            "date_filed": "2026-12-02", "document_number": 282,
+            "published_pdf_url": (
+                "https://www.govinfo.gov/content/pkg/USCOURTS-neb-8_25-bk-81134/"
+                "pdf/USCOURTS-neb-8_25-bk-81134-2.pdf"
+            ),
+            "sha1": sha1(pdf).hexdigest(),
+        }
+        with TemporaryDirectory() as directory:
+            batch = Path(directory) / "batch.json"
+            row = {"receipt": receipt, "sha256": sha256(pdf).hexdigest()}
+            (batch.parent / "govinfo-99-282.pdf").write_bytes(pdf)
+            batch.write_text(json.dumps([row]))
+            with self.assertRaisesRegex(ValueError, "inconsistent public court identity"):
+                intake.load_batch(batch)
+            receipt["court_id"] = "nebraskab"
+            batch.write_text(json.dumps([row]))
+            ((filing, _),) = intake.load_batch(batch)
+            self.assertEqual(filing.court_id, "nebraskab")
+
     def filing(self, document, existing=None):
         return intake.Filing(
             docket_id=99,
