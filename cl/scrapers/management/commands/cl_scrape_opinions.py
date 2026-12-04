@@ -678,22 +678,59 @@ class Command(ScraperCommand):
                 "sha1",
                 "local_path",
                 "extraction_chars",
+                "cluster__blocked",
+                "cluster__date_blocked",
+                "cluster__docket__blocked",
+                "cluster__docket__date_blocked",
+                "main_version_id",
             )
         )
         checkpoint = {}
+        public_files = {}
         for row in matches.iterator(chunk_size=500):
-            stored_url, court_id, docket, filed, pk, digest, path, chars = row
+            (
+                stored_url, court_id, docket, filed, pk, digest, path, chars,
+                cluster_blocked, cluster_date, docket_blocked, docket_date,
+                main_version,
+            ) = row
             url = lookup_urls[stored_url]
             if (
-                url in checkpoint
-                or court_id != court.pk
+                court_id != court.pk
                 or expected[url] != (docket, filed)
                 or len(digest) != 40
                 or not path
                 or not default_storage.exists(path)
             ):
                 raise CommandError(f"Stored original does not match publisher: {url}")
+            is_public_current = (
+                cluster_blocked is False
+                and cluster_date is None
+                and docket_blocked is False
+                and docket_date is None
+                and main_version is None
+            )
+            public_file = (path, digest) if is_public_current else None
+            if url in checkpoint:
+                # The provider can later mirror an original already ingested
+                # directly. Count the shared, verified file once in the roster.
+                if (
+                    not puerto_rico_ledger
+                    or public_file is None
+                    or public_files[url] != public_file
+                ):
+                    raise CommandError(
+                        f"Conflicting stored originals for publisher: {url}"
+                    )
+                with default_storage.open(path, "rb") as original:
+                    if sha1(original.read()) != digest:
+                        raise CommandError(
+                            f"Stored duplicate bytes do not match publisher: {url}"
+                        )
+                prior_id, _, prior_chars = checkpoint[url]
+                if (not chars, pk) >= (not prior_chars, prior_id):
+                    continue
             checkpoint[url] = pk, digest, chars
+            public_files[url] = public_file
         return checkpoint
 
     async def get_opinions_content(

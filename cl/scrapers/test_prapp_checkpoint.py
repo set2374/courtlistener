@@ -1,5 +1,6 @@
 """Regression tests for the Puerto Rico publisher ledger in the native command."""
 from datetime import date
+from io import BytesIO
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
@@ -12,6 +13,7 @@ from cl.scrapers.management.commands import cl_scrape_opinions as scraper
 PUBLISHER = "https://www.poderjudicial.pr/ta/2026"
 FILING_DATE = date(2026, 10, 14)
 PDF = b"%PDF-1.5\nsynthetic PDF"
+PUBLIC_CURRENT = (False, None, False, None, None)
 
 
 def filing(docket, filed=FILING_DATE, suffix=""):
@@ -37,7 +39,7 @@ class LedgerCheckpointTest(TestCase):
         self.assertIn(corrected, candidates)
         pdf_rows = Mock()
         pdf_rows.annotate.return_value.values_list.return_value.iterator.return_value = [
-            (corrected, "prapp", item["docket_numbers"], FILING_DATE, 123, "a"*40, "public.pdf", 500)
+            (corrected, "prapp", item["docket_numbers"], FILING_DATE, 123, "a"*40, "public.pdf", 500, *PUBLIC_CURRENT)
         ]
         with patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=pdf_rows))) as opinions:
             with patch.object(scraper, "default_storage", exists=Mock(return_value=True)):
@@ -58,12 +60,64 @@ class LedgerCheckpointTest(TestCase):
             with self.subTest(court=court, docket=docket, filed=filed):
                 pdf_rows = Mock()
                 pdf_rows.annotate.return_value.values_list.return_value.iterator.return_value = [
-                    (corrected, court, docket, filed, 123, "a"*40, "public.pdf", 500)
+                    (corrected, court, docket, filed, 123, "a"*40, "public.pdf", 500, *PUBLIC_CURRENT)
                 ]
                 with patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=pdf_rows))):
                     with self.assertRaises(scraper.CommandError):
                         scraper.Command.published_original_checkpoint(
                             [item], SimpleNamespace(pk="prapp"), puerto_rico_ledger=True
+                        )
+
+    def test_exact_public_copies_count_as_one_and_prefer_readable(self):
+        item = filing("TA2026CE01003")
+        url = item["download_urls"]
+        digest = scraper.sha1(PDF)
+        identity = (url, "prapp", item["docket_numbers"], FILING_DATE)
+        rows = [
+            (*identity, 2147450000, digest, "public.pdf", 42, *PUBLIC_CURRENT),
+            (*identity, 124, digest, "public.pdf", 0, *PUBLIC_CURRENT),
+            (*identity, 123, digest, "public.pdf", 42, *PUBLIC_CURRENT),
+        ]
+        for order in (rows, rows[::-1]):
+            queryset = Mock()
+            queryset.annotate.return_value.values_list.return_value.iterator.return_value = order
+            storage = Mock(exists=Mock(return_value=True), open=Mock(side_effect=lambda *args: BytesIO(PDF)))
+            with (
+                patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=queryset))),
+                patch.object(scraper, "default_storage", storage),
+            ):
+                actual = scraper.Command.published_original_checkpoint(
+                    [item], SimpleNamespace(pk="prapp"), puerto_rico_ledger=True
+                )
+            self.assertEqual(actual, {url: (123, digest, 42)})
+
+    def test_duplicate_checkpoint_keeps_conflicts_visible(self):
+        item = filing("TA2026CE01003")
+        digest = scraper.sha1(PDF)
+        identity = (item["download_urls"], "prapp", item["docket_numbers"], FILING_DATE)
+        original = (*identity, 123, digest, "public.pdf", 42, *PUBLIC_CURRENT)
+        cases = (
+            (True, PDF, "b" * 40, "public.pdf", PUBLIC_CURRENT),
+            (True, PDF, digest, "other.pdf", PUBLIC_CURRENT),
+            (True, PDF, digest, "public.pdf", (True, FILING_DATE, False, None, None)),
+            (True, PDF, digest, "public.pdf", (False, None, False, None, 999)),
+            (True, b"nonmatching original", digest, "public.pdf", PUBLIC_CURRENT),
+            (False, PDF, digest, "public.pdf", PUBLIC_CURRENT),
+        )
+        for ledger, stored, second_digest, path, policy in cases:
+            with self.subTest(ledger=ledger, stored=stored, second_digest=second_digest, path=path, policy=policy):
+                queryset = Mock()
+                queryset.annotate.return_value.values_list.return_value.iterator.return_value = [
+                    original, (*identity, 456, second_digest, path, 42, *policy)
+                ]
+                storage = Mock(exists=Mock(return_value=True), open=Mock(return_value=BytesIO(stored)))
+                with (
+                    patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=queryset))),
+                    patch.object(scraper, "default_storage", storage),
+                ):
+                    with self.assertRaises(scraper.CommandError):
+                        scraper.Command.published_original_checkpoint(
+                            [item], SimpleNamespace(pk="prapp"), puerto_rico_ledger=ledger
                         )
 
     def test_url_repair_excludes_unrelated_paths_and_hosts(self):
