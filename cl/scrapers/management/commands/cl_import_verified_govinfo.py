@@ -18,8 +18,11 @@ from cl.scrapers.management.commands.cl_prepare_govinfo_filings import (
     DIGEST_256,
     GOVINFO,
     JPML_PDF_URL,
+    NATIVE_ID_FLOOR,
     PDF_LIMIT,
+    TENTH_CIRCUIT_DOCKET,
     native_document_paths,
+    tenth_circuit_provider_docket,
 )
 from cl.scrapers.management.commands.cl_scrape_opinions import (
     make_objects,
@@ -28,7 +31,6 @@ from cl.scrapers.management.commands.cl_scrape_opinions import (
 from cl.search.cluster_sources import ClusterSources
 from cl.search.models import Docket, Opinion
 
-NATIVE_ID_FLOOR = 1_500_000_000
 STANDARD_BATCH_LIMIT = 6
 BATCH_LIMIT = 24
 BATCH_PDF_LIMIT = STANDARD_BATCH_LIMIT * PDF_LIMIT
@@ -43,7 +45,7 @@ PDF_URL = re.compile(
 class Filing:
     docket_id: int
     court_id: str
-    pacer_case_id: str
+    pacer_case_id: str | None
     date_filed: date
     document_number: int
     published_pdf_url: str
@@ -52,7 +54,7 @@ class Filing:
 
     @property
     def identity(self):
-        return self.court_id, self.pacer_case_id, self.document_number
+        return self.court_id, self.pacer_case_id or self.docket_id, self.document_number
 
 
 def load_batch(batch):
@@ -70,12 +72,17 @@ def load_batch(batch):
             source_court = "jpml"
         docket = receipt["docket_id"]
         document = receipt["document_number"]
+        pacer_case_id = receipt["pacer_case_id"]
+        docket_binding = (
+            pacer_case_id is None and match and source_court == "ca10"
+            and TENTH_CIRCUIT_DOCKET.fullmatch(match["package"].removeprefix("USCOURTS-ca10-"))
+        )
         digest = row["sha256"]
         existing = row.get("existing_opinion_id")
         if (
             type(docket) is not int or docket < 1
             or type(document) is not int or document < 1
-            or not re.fullmatch(r"[0-9]+", receipt["pacer_case_id"])
+            or not (docket_binding or isinstance(pacer_case_id, str) and re.fullmatch(r"[0-9]+", pacer_case_id))
             or source_court is None or source_court != receipt["court_id"]
             or not DIGEST_1.fullmatch(receipt["sha1"])
             or not DIGEST_256.fullmatch(digest)
@@ -125,12 +132,28 @@ def check_identity_sequence():
 
 
 def disposition(filing, *, lock=False, known_opinions=()):
-    dockets = Docket.objects.filter(
-        court_id=filing.court_id, pacer_case_id=filing.pacer_case_id,
-    ).select_related("court").order_by("pk")
-    if lock:
-        dockets = dockets.select_for_update(of=("self",))
-    family = {docket.pk: docket for docket in dockets}
+    pacer_case_id = filing.pacer_case_id
+    anchored = None
+    if pacer_case_id is None:
+        match = PDF_URL.fullmatch(filing.published_pdf_url)
+        number = match["package"].removeprefix("USCOURTS-ca10-") if match else ""
+        anchored = tenth_circuit_provider_docket(filing.court_id, number, lock=lock)
+        if not anchored or anchored.pk != filing.docket_id:
+            return None, None, "docket_identity_unavailable"
+        pacer_case_id = anchored.pacer_case_id
+        if pacer_case_id and not re.fullmatch(r"[0-9]+", pacer_case_id):
+            return None, None, "docket_identity_unavailable"
+    if pacer_case_id:
+        dockets = Docket.objects.filter(
+            court_id=filing.court_id, pacer_case_id=pacer_case_id,
+        ).select_related("court").order_by("pk")
+        if lock:
+            dockets = dockets.select_for_update(of=("self",))
+        family = {docket.pk: docket for docket in dockets}
+    elif anchored is not None:
+        family = {anchored.pk: anchored}
+    else:
+        return None, None, "docket_identity_unavailable"
     docket = family.get(filing.docket_id)
     if docket is None or not docket.docket_number_raw or not docket.case_name:
         return None, None, "docket_identity_unavailable"
@@ -140,7 +163,9 @@ def disposition(filing, *, lock=False, known_opinions=()):
     if any(member.blocked for member in family.values()):
         return None, None, "docket_policy_hold"
 
-    exact_path, other_document_path = native_document_paths(*filing.identity)
+    exact_path = other_document_path = None
+    if pacer_case_id:
+        exact_path, other_document_path = native_document_paths(filing.court_id, pacer_case_id, filing.document_number)
     direct = Q(download_url=filing.published_pdf_url) | Q(sha1=filing.sha1)
     opinions = Opinion.objects.select_related("cluster")
     if lock:
@@ -160,9 +185,10 @@ def disposition(filing, *, lock=False, known_opinions=()):
         url_matches = opinion.download_url == filing.published_pdf_url
         same_bytes = opinion.sha1 == filing.sha1
         path = opinion.local_path.name or ""
+        path_matches = exact_path and exact_path.fullmatch(path)
         if (
             public_primary and opinion.pk < NATIVE_ID_FLOOR
-            and (exact_path.fullmatch(path) or (not path and same_bytes))
+            and (path_matches or (not path and same_bytes))
         ):
             provider.append(opinion)
         elif (
@@ -171,11 +197,11 @@ def disposition(filing, *, lock=False, known_opinions=()):
             and opinion.cluster.source == ClusterSources.DIRECT_COURT_INPUT
         ):
             official.append(opinion)
-        elif url_matches or same_bytes or exact_path.fullmatch(path):
+        elif url_matches or same_bytes or path_matches:
             return None, None, "existing_source_conflict"
         elif (
             opinion.cluster.date_filed == filing.date_filed
-            and not other_document_path.fullmatch(path)
+            and not (other_document_path and other_document_path.fullmatch(path))
             and opinion.pk not in known_opinions
         ):
             unknown_same_day = True

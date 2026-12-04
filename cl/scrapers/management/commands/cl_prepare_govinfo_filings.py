@@ -23,9 +23,11 @@ PROOF_VERSION = 1
 # Keep the Library's public proof and queue limits aligned with native intake.
 PDF_LIMIT = 40_000_000
 GOVINFO = "https://www.govinfo.gov"
+NATIVE_ID_FLOOR = 1_500_000_000
 COURT_ALIASES = {**pacer_to_cl_ids, "ca13": "cafc", "caDC": "cadc"}
 DISTRICT_DOCKET = re.compile(r"[0-9]+:[0-9]{2}-[a-z]{2,4}-[0-9]+", re.IGNORECASE)
 TENTH_CIRCUIT_PADDED_DOCKET = re.compile(r"(?P<year>[0-9]{2})-0+(?P<serial>[1-9][0-9]{0,4})")
+TENTH_CIRCUIT_DOCKET = re.compile(r"(?P<year>[0-9]{2})-0?(?P<serial>[1-9][0-9]{3})")
 NEBRASKA_BANKRUPTCY_DOCKET = re.compile(
     r"[48]:(?P<year>[0-9]{2})-(?:bk|ap)-(?P<serial>[0-9]{5})"
 )
@@ -103,6 +105,30 @@ def matching_dockets(court, docket):
     )
 
 
+def tenth_circuit_provider_docket(court, docket_number, *, lock=False):
+    if court != "ca10" or not (number := TENTH_CIRCUIT_DOCKET.fullmatch(docket_number)):
+        return None
+    short = f"{number['year']}-{number['serial']}"
+    forms = (short, f"{number['year']}-0{number['serial']}")
+    query = Docket.objects.filter(
+        Q(docket_number__in=forms) | Q(docket_number_raw__in=forms), court_id=court,
+    ).select_related("court").order_by("pk")
+    if lock:
+        query = query.select_for_update(of=("self",))
+    matches = list(query[:2])
+    if len(matches) != 1:
+        return None
+    docket = matches[0]
+    if (
+        not 0 < docket.pk < NATIVE_ID_FLOOR or docket.source not in Docket.RECAP_SOURCES()
+        or docket.docket_number not in forms or docket.docket_number_raw not in forms
+        or docket.blocked is not False or docket.date_blocked is not None
+        or not (docket.case_name or "").strip()
+    ):
+        return None
+    return docket
+
+
 def native_document_paths(court, case_number, document):
     bucket = get_bucket_name(court, case_number)
     filename = get_document_filename(court, case_number, document, 0)
@@ -169,12 +195,18 @@ def resolve_filing(stamp, court, repeated):
     if len(dockets) != 1:
         return {"status": "docket_identity_unresolved"}
     docket = dockets[0]
-    if docket.blocked or not docket.pacer_case_id or not docket.docket_number_raw or not docket.case_name:
+    if docket.blocked or not docket.docket_number_raw or not docket.case_name:
         return {"status": "docket_restricted_or_incomplete"}
-    docket_family = Docket.objects.filter(court_id=court, pacer_case_id=docket.pacer_case_id)
-    if docket_family.filter(blocked=True).exists():
-        return {"status": "docket_restricted_or_incomplete"}
-    family_ids = list(docket_family.values_list("id", flat=True))
+    if docket.pacer_case_id:
+        docket_family = Docket.objects.filter(court_id=court, pacer_case_id=docket.pacer_case_id)
+        if docket_family.filter(blocked=True).exists():
+            return {"status": "docket_restricted_or_incomplete"}
+        family_ids = list(docket_family.values_list("id", flat=True))
+    else:
+        bound = tenth_circuit_provider_docket(court, stamp["docket_number"])
+        if not bound or bound.pk != docket.pk:
+            return {"status": "docket_restricted_or_incomplete"}
+        family_ids = [docket.pk]
     filed = date.fromisoformat(stamp["filed_date"])
     direct = list(
         Opinion.objects.filter(Q(download_url=stamp["pdf"]) | Q(sha1=stamp["sha1"]))
@@ -200,11 +232,15 @@ def resolve_filing(stamp, court, repeated):
         return {"status": "source_or_digest_identity_conflict"}
     if repeated:
         return {"status": "multiple_publisher_granules_for_filing"}
-    exact_path, other_path = native_document_paths(court, docket.pacer_case_id, stamp["document_number"])
     related = (
         Opinion.objects.filter(cluster__docket_id__in=family_ids, main_version__isnull=True)
         .select_related("cluster").only(*OPINION_FIELDS)
     )
+    if not docket.pacer_case_id:
+        if related.filter(cluster__date_filed=filed).exists():
+            return {"status": "same_day_opinion_identity_unresolved"}
+        return intake_receipt(stamp, court, docket, "ready_for_native_import")
+    exact_path, other_path = native_document_paths(court, docket.pacer_case_id, stamp["document_number"])
     providers = [row for row in related if exact_path.fullmatch(row.local_path.name or "")]
     if providers:
         if len(providers) == 1 and providers[0].cluster.date_filed == filed and not providers[0].cluster.blocked:
@@ -223,7 +259,7 @@ def intake_receipt(stamp, court, docket, status):
         "receipt": {
             "docket_id": docket.pk,
             "court_id": court,
-            "pacer_case_id": docket.pacer_case_id,
+            "pacer_case_id": docket.pacer_case_id or None,
             "date_filed": date.fromisoformat(stamp["filed_date"]).isoformat(),
             "document_number": stamp["document_number"],
             "published_pdf_url": stamp["pdf"],
@@ -328,7 +364,7 @@ def prepare(manifest, reconciliation, filing_report, cache):
 
     def receipt_key(entry):
         receipt = entry["receipt"]
-        return (receipt["court_id"], receipt["pacer_case_id"], receipt["document_number"])
+        return (receipt["court_id"], receipt["pacer_case_id"] or receipt["docket_id"], receipt["document_number"])
 
     ready = Counter(receipt_key(row) for row in output if "receipt" in row)
     for row in output:

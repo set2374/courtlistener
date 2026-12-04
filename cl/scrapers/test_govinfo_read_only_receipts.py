@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import date
 from hashlib import sha1, sha256
 from io import StringIO
@@ -14,6 +15,74 @@ from cl.scrapers.management.commands import cl_prepare_govinfo_filings as prepar
 
 
 class ReadOnlyReceiptTest(TestCase):
+    def docket_bound_filing(self):
+        return replace(
+            self.filing(15), court_id="ca10", pacer_case_id=None,
+            published_pdf_url=(
+                "https://www.govinfo.gov/content/pkg/USCOURTS-ca10-26-09600/"
+                "pdf/USCOURTS-ca10-26-09600-0.pdf"
+            ),
+        )
+
+    def test_public_provider_docket_requires_unique_exact_number_and_provenance(self):
+        native = dict(
+            pk=99, docket_number="26-9600", docket_number_raw="26-9600",
+            source=prepare.Docket.RECAP, blocked=False, date_blocked=None, case_name="Public case",
+        )
+        cases = (
+            ([native], True),
+            ([native, {**native, "pk": 100, "docket_number": "another", "blocked": True}], False),
+            ([{**native, "source": prepare.Docket.SCRAPER}], False),
+            ([{**native, "date_blocked": date(2026, 12, 1)}], False),
+            ([{**native, "pk": prepare.NATIVE_ID_FLOOR}], False),
+            ([{**native, "docket_number_raw": "other"}], False),
+        )
+        for rows, allowed in cases:
+            with self.subTest(rows=rows), patch.object(prepare.Docket.objects, "filter") as query:
+                lookup = query.return_value.select_related.return_value.order_by.return_value
+                locked = lookup.select_for_update.return_value
+                locked.__getitem__.return_value = [SimpleNamespace(**row) for row in rows]
+                result = prepare.tenth_circuit_provider_docket("ca10", "26-09600", lock=True)
+                self.assertEqual(result is not None, allowed)
+                lookup.select_for_update.assert_called_once_with(of=("self",))
+                [conditions] = query.call_args.args
+                self.assertEqual(conditions.children, [
+                    ("docket_number__in", ("26-9600", "26-09600")),
+                    ("docket_number_raw__in", ("26-9600", "26-09600")),
+                ])
+                self.assertEqual(query.call_args.kwargs, {"court_id": "ca10"})
+
+    def test_missing_pacer_receipt_refuses_a_different_docket_and_unproved_same_day_opinion(self):
+        filing = self.docket_bound_filing()
+        docket = SimpleNamespace(pk=99, pacer_case_id=None, blocked=False, docket_number_raw="26-9600", case_name="Case")
+        row = SimpleNamespace(
+            pk=110, main_version_id=None, local_path=SimpleNamespace(name=""),
+            download_url="https://www.ca10.uscourts.gov/other.pdf", sha1="b" * 40,
+            cluster=SimpleNamespace(docket_id=99, blocked=False, date_filed=filing.date_filed),
+        )
+        with (
+            patch.object(intake, "tenth_circuit_provider_docket", return_value=docket) as anchor,
+            patch.object(intake.Opinion.objects, "select_related") as opinions,
+        ):
+            store = opinions.return_value.select_for_update.return_value.order_by.return_value
+            store.filter.side_effect = [[], [], [], [row]]
+            self.assertEqual(intake.disposition(replace(filing, docket_id=100), lock=True)[2], "docket_identity_unavailable")
+            self.assertEqual(intake.disposition(filing, lock=True)[2], "ready")
+            self.assertEqual(intake.disposition(filing, lock=True)[2], "unidentified_same_day_opinion")
+            anchor.assert_called_with("ca10", "26-09600", lock=True)
+
+    def test_docket_anchor_observes_family_hold_if_pacer_case_id_is_added(self):
+        filing = self.docket_bound_filing()
+        docket = SimpleNamespace(pk=99, pacer_case_id="811", docket_number_raw="26-9600", case_name="Case", blocked=False)
+        with (
+            patch.object(intake, "tenth_circuit_provider_docket", return_value=docket),
+            patch.object(intake.Docket.objects, "filter") as query,
+        ):
+            family = query.return_value.select_related.return_value.order_by.return_value
+            family.select_for_update.return_value = [docket, SimpleNamespace(pk=102, blocked=True)]
+            self.assertEqual(intake.disposition(filing, lock=True)[2], "docket_policy_hold")
+            query.assert_called_once_with(court_id="ca10", pacer_case_id="811")
+
     def test_tenth_circuit_candidates_preserve_exact_forms_and_reject_collision(self):
         for court, docket, short in (
             ("ca10", "26-03222", "26-3222"),
