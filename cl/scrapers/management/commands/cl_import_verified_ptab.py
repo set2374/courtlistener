@@ -1,4 +1,4 @@
-"""Apply verified Board and Appeals Review Panel originals through the native scraper."""
+"""Apply verified USPTO decision originals through the native scraper."""
 
 import asyncio
 import json
@@ -31,8 +31,10 @@ PDF_PATH = re.compile(
     r"[^/\\?#\x00-\x1f]+[.]pdf",
     re.I,
 )
+DIRECTOR = "Director of the United States Patent and Trademark Office"
+DIRECTOR_ISSUERS = {DIRECTOR, f"Acting {DIRECTOR}"}
 ISSUERS = {
-    "ptab": {"Patent Trial and Appeal Board", "Appeals Review Panel"},
+    "ptab": {"Patent Trial and Appeal Board", "Appeals Review Panel"} | DIRECTOR_ISSUERS,
     "bpai": {"Board of Patent Appeals and Interferences"},
 }
 PTAB_START = date(2012, 9, 16)
@@ -54,11 +56,17 @@ def board_pdf(url):
 PTAB = TaxDecisionSource("PTAB", CATALOGUE, "ptab", ("ptab", "bpai"), board_pdf)
 
 
+def director_authority(row):
+    return f"{row['issuing_official']}, {row['issuer']}"
+
+
 class BoardOriginals(StagedOpinions):
     def __init__(self, court_id, rows, originals):
         super().__init__(court_id, rows, originals, source=PTAB)
         for case, row in zip(self.cases, rows, strict=True):
             case["status"] = STATUSES[row["designation"]]
+            case["author"] = row.get("issuing_official", "")
+            case["judge"] = director_authority(row) if case["author"] else ""
 
     def _get_blocked_statuses(self):
         return [False] * len(self.cases)
@@ -94,6 +102,11 @@ def identity(row):
         )
         if not exact:
             return "existing_identity_conflict", None
+        if row["issuer"] in DIRECTOR_ISSUERS and (
+            cluster.judges != clean_attribute("judges", director_authority(row))
+            or opinion.author_str != clean_attribute("authors", row["issuing_official"])
+        ):
+            return "existing_identity_conflict", None
         if cluster.precedential_status != STATUSES[row["designation"]]:
             return "designation_changed", None
         return "exact_existing", opinion
@@ -124,6 +137,12 @@ class Command(BaseCommand):
                 if (row["issuer"] not in ISSUERS[court] or row["designation"] not in STATUSES
                         or (court == "bpai" and date.fromisoformat(row["date"]) >= PTAB_START)):
                     raise ValueError("Unqualified PTAB issuer or designation")
+                official = row.get("issuing_official", "")
+                if row["issuer"] in DIRECTOR_ISSUERS:
+                    if not re.fullmatch(r"[A-Z][A-Z .'\-]{0,79}", official) or official != " ".join(official.split()):
+                        raise ValueError("Unqualified USPTO Director name")
+                elif official:
+                    raise ValueError("Named Director authority requires a Director role")
             dates = Counter((row["court_id"], row["docket"], row["date"]) for row in rows)
             if any(count > 1 for count in dates.values()):
                 raise ValueError("PTAB batch contains distinct documents on the same docket and date")
@@ -155,6 +174,8 @@ class Command(BaseCommand):
                 }}
                 if opinion is not None:
                     result.update(opinion_id=opinion.pk, cluster_id=opinion.cluster_id)
+                if row["issuer"] in DIRECTOR_ISSUERS:
+                    result["issuing_official"] = row["issuing_official"]
                 self.stdout.write(json.dumps(result))
         except (KeyError, TypeError, ValueError, OSError, Court.DoesNotExist) as exc:
             raise CommandError(str(exc)) from exc
