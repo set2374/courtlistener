@@ -44,6 +44,13 @@ class NinthCircuitFeedTests(SimpleTestCase):
             {ORIGINAL, COMPANION},
         )
 
+    def test_suffixed_order_does_not_infer_an_unsuffixed_companion(self):
+        suffixed = ORIGINAL.replace(".pdf", "_02_Order.pdf")
+        published = scraper.CA9_DECISION_URL.fullmatch(suffixed)
+        self.assertEqual(
+            scraper.ca9_companion_urls(PDF_TEXT, published, FILED), {suffixed}
+        )
+
     def test_checks_date_publication_and_court(self):
         for invalid in (
             PDF_TEXT.replace("December 3", "December 4"),
@@ -96,7 +103,7 @@ class NinthCircuitFeedTests(SimpleTestCase):
                     SimpleNamespace(values_list=lambda *fields: persisted(rows)),
                 ]
                 extract.return_value = Mock(json=Mock(return_value={"content": PDF_TEXT}))
-                return await scraper.ca9_covered_by_companion(ITEM, b"%PDF", "new-hash")
+                return await scraper.ca9_covered_by_companion(ITEM, b"%PDF-", "new-hash")
 
         self.assertTrue(await reconcile([already_represented]))
         self.assertFalse(await reconcile([]))

@@ -76,13 +76,14 @@ DELAWARE_CCLD = re.compile(
 )
 
 
-CA9_FEEDS = frozenset(
+CA9_SOURCES = frozenset(
     f"juriscraper.opinions.united_states.federal_appellate.ca9_{suffix}"
-    for suffix in ("p", "u")
+    for suffix in ("p", "u", "catalogue_p", "catalogue_u")
 )
 CA9_DECISION_URL = re.compile(
     r"https://cdn\.ca9\.uscourts\.gov/datastore/(?P<stream>opinions|memoranda)/"
-    r"(?P<day>[0-9]{4}/[0-9]{2}/[0-9]{2})/(?P<docket>[0-9]{2}-[0-9]+)\.pdf"
+    r"(?P<day>[0-9]{4}/[0-9]{2}/[0-9]{2})/"
+    r"(?P<docket>[0-9]{2}-[0-9]+)(?P<edition>_[A-Za-z0-9_-]+)?\.pdf"
 )
 CA9_DOCKET = re.compile(r"[0-9]{2}-[0-9]+")
 CA9_CAPTION_DOCKETS = re.compile(
@@ -127,6 +128,9 @@ def ca9_companion_urls(text, published, filed):
     }
     if published["docket"] not in docket_numbers:
         raise InvalidDocumentError("Ninth Circuit decision lacks its published appellate docket")
+    if published["edition"]:
+        # Separate orders may share an appellate docket and filing day.
+        return {published[0]}
     source = "https://cdn.ca9.uscourts.gov/datastore"
     return {
         f"{source}/{published['stream']}/{published['day']}/{docket}.pdf"
@@ -151,6 +155,8 @@ async def ca9_covered_by_companion(item, content, digest):
         or published["day"] != item["case_dates"].strftime("%Y/%m/%d")
     ):
         raise InvalidDocumentError("Unexpected Ninth Circuit decision URL")
+    if not content.startswith(b"%PDF-"):
+        raise InvalidDocumentError("Ninth Circuit original is not a PDF")
     with BytesIO(content) as original:
         extraction = await microservice("document-extract", file=original, file_type="pdf")
     extraction.raise_for_status()
@@ -612,7 +618,7 @@ class Command(ScraperCommand):
         full_crawl = (
             full_crawl
             or puerto_rico_ledger
-            or site.court_id in CA9_FEEDS
+            or site.court_id in CA9_SOURCES
             or getattr(site, "recheck_all_published_documents", False)
         )
         dup_checker = DupChecker(court, full_crawl=full_crawl)
@@ -1231,7 +1237,7 @@ class Command(ScraperCommand):
                     "lookup_by": "sha1",
                 }
 
-            if site.court_id in CA9_FEEDS and await ca9_covered_by_companion(
+            if site.court_id in CA9_SOURCES and await ca9_covered_by_companion(
                 case_dict, content, sha1_hash
             ):
                 logger.info(
@@ -1297,7 +1303,10 @@ class Command(ScraperCommand):
         ) = await sync_to_async(make_objects)(
             item, child_court or court, opinions_content,
             resolved_docket=resolved_docket,
-            qualified_archive_storage=callable(getattr(site, "qualify_publisher_original", None)),
+            qualified_archive_storage=(
+                site.court_id in CA9_SOURCES
+                or callable(getattr(site, "qualify_publisher_original", None))
+            ),
         )
 
         await sync_to_async(save_everything)(
