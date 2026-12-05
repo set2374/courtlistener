@@ -7,7 +7,7 @@ import traceback
 from datetime import date
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -66,6 +66,14 @@ class TransientOpinionSourceError(Exception):
 
 
 TRANSIENT_SOURCE_ERRORS = (httpx.TransportError, TransientOpinionSourceError)
+
+
+class ArchiveOriginal(NamedTuple):
+    pk: int
+    digest: str
+    path: str
+    text_chars: int | None
+
 DELAYED_RETRY_SECONDS = 60
 PUERTO_RICO_LEDGER = "juriscraper.opinions.united_states.territories.prapp"
 PUERTO_RICO_PUBLISHER_HOSTS = frozenset({
@@ -466,12 +474,27 @@ class Command(ScraperCommand):
             site, "checkpoint_published_originals", False
         )
         checkpoint = {}
+        checkpoint_holds: set[str] = set()
+        checkpoint_missing: dict[str, list[ArchiveOriginal]] = {}
         checkpoint_urls = getattr(
             site, "published_original_checkpoint_urls", None
         )
+        qualified_archive = callable(getattr(site, "qualify_publisher_original", None))
+        archive_editions = {}
+        if qualified_archive:
+            for item in site:
+                url = item["download_urls"]
+                edition = (item["docket_numbers"], item["case_dates"])
+                archive_editions.setdefault(edition, set()).update(
+                    (url, *site.publisher_original_aliases(url))
+                )
         if resume_originals:
+            checkpoint_options = {"puerto_rico_ledger": puerto_rico_ledger}
+            if qualified_archive:
+                checkpoint_options["held_urls"] = checkpoint_holds
+                checkpoint_options["missing_originals"] = checkpoint_missing
             checkpoint = await sync_to_async(self.published_original_checkpoint)(
-                site, court, puerto_rico_ledger=puerto_rico_ledger
+                site, court, **checkpoint_options
             )
 
         # do not update the site hash on a backscrape or manual full crawl
@@ -481,9 +504,14 @@ class Command(ScraperCommand):
         added_originals = 0
         held = 0
         requeued = 0
+        restored = 0
         skipped_invalid_documents = 0
         for i, item in enumerate(site):
-            stored = checkpoint.get(item.get("download_urls"))
+            url = item.get("download_urls")
+            if url in checkpoint_holds:
+                skipped_invalid_documents += 1
+                continue
+            stored = checkpoint.get(url)
             if stored:
                 opinion_id, digest, text_length = stored
                 if audit_originals:
@@ -508,7 +536,34 @@ class Command(ScraperCommand):
                 next_date = None
 
             try:
-                if puerto_rico_ledger:
+                if qualified_archive:
+                    content = await site.download_content(
+                        url, media_root=settings.MEDIA_ROOT
+                    )
+                    if url in checkpoint_missing:
+                        original = await sync_to_async(self.restore_archive_original)(
+                            checkpoint_missing[url], content
+                        )
+                        if not original.text_chars:
+                            await self.queue_opinion_extraction(
+                                original.pk, site, ocr_available
+                            )
+                            requeued += 1
+                        held += 1
+                        restored += 1
+                        continue
+                    await site.qualify_publisher_original(item, content)
+                    if await sync_to_async(self.archive_digest_already_held)(
+                        item, court, sha1(content)
+                    ):
+                        held += 1
+                        continue
+                    edition = (item["docket_numbers"], item["case_dates"])
+                    await sync_to_async(self.check_archive_docket_edition)(
+                        site, item, court, archive_editions[edition]
+                    )
+                    item = dict(item, content=content)
+                elif puerto_rico_ledger:
                     content = await self.puerto_rico_original(site, item)
                     if await sync_to_async(self.puerto_rico_duplicate)(
                         item, court, sha1(content)
@@ -528,7 +583,8 @@ class Command(ScraperCommand):
             except ConsecutiveDuplicatesError:
                 break
             except SingleDuplicateError:
-                pass
+                if qualified_archive:
+                    skipped_invalid_documents += 1
             except (BadContentError, InvalidDocumentError):
                 logger.warning(
                     "Invalid publisher document: %s", item["download_urls"]
@@ -546,6 +602,8 @@ class Command(ScraperCommand):
             self.scrape_target_descr,
         )
         if resume_originals:
+            if qualified_archive:
+                logger.info("%s: Restored publisher originals=%s", site.court_id, restored)
             logger.info(
                 "%s: Publisher originals held=%s added=%s extraction_requeued=%s",
                 site.court_id,
@@ -556,9 +614,11 @@ class Command(ScraperCommand):
             expected_originals = (
                 len(site) if checkpoint_urls is None else len(checkpoint_urls)
             )
-            if (
-                held + added_originals != expected_originals
-                and not skipped_invalid_documents
+            accounted = held + added_originals
+            if qualified_archive:
+                accounted += skipped_invalid_documents
+            if accounted != expected_originals and (
+                qualified_archive or not skipped_invalid_documents
             ):
                 raise CommandError("Publisher original checkpoint did not reconcile")
             if requeued:
@@ -646,7 +706,9 @@ class Command(ScraperCommand):
         )
 
     @staticmethod
-    def published_original_checkpoint(site, court, *, puerto_rico_ledger=False):
+    def published_original_checkpoint(
+        site, court, *, puerto_rico_ledger=False, held_urls=None, missing_originals=None
+    ):
         """Bind stored originals to all three publisher decision identifiers."""
         urls = getattr(site, "published_original_checkpoint_urls", None)
         items = [
@@ -668,6 +730,12 @@ class Command(ScraperCommand):
             for item in items:
                 for candidate in Command.puerto_rico_corrected_urls(item):
                     lookup_urls.setdefault(candidate, item["download_urls"])
+        aliases = getattr(site, "publisher_original_aliases", None)
+        if aliases:
+            for url in expected:
+                for alias in aliases(url):
+                    if lookup_urls.setdefault(alias, url) != url:
+                        raise CommandError("Publisher original aliases overlap")
         matches = (
             Opinion.objects.filter(download_url__in=lookup_urls)
             .annotate(extraction_chars=Length(Trim("plain_text")))
@@ -687,6 +755,11 @@ class Command(ScraperCommand):
                 "main_version_id",
             )
         )
+        if held_urls is not None:
+            return Command.qualified_archive_checkpoint(
+                matches.iterator(chunk_size=500), lookup_urls, expected,
+                court.pk, held_urls, missing_originals,
+            )
         checkpoint = {}
         public_files = {}
         for row in matches.iterator(chunk_size=500):
@@ -734,6 +807,138 @@ class Command(ScraperCommand):
             checkpoint[url] = pk, digest, chars
             public_files[url] = public_file
         return checkpoint
+
+    @staticmethod
+    def qualified_archive_checkpoint(
+        matches, lookup_urls, expected, court_id, held_urls, missing_originals
+    ):
+        copies: dict[str, list[ArchiveOriginal]] = {}
+        for row in matches:
+            stored_url, stored_court, docket, filed, pk, digest, path, chars, *flags = row
+            url = lookup_urls[stored_url]
+            if (
+                stored_court != court_id or expected[url] != (docket, filed)
+                or not re.fullmatch(r"[0-9a-f]{40}", digest or "")
+                or not path or flags != [False, None, False, None, None]
+            ):
+                held_urls.add(url)
+                continue
+            copies.setdefault(url, []).append(ArchiveOriginal(pk, digest, path, chars))
+
+        checkpoint = {}
+        for url, entries in copies.items():
+            if url in held_urls:
+                continue
+            if len({entry.digest for entry in entries}) != 1:
+                held_urls.add(url)
+                continue
+            existing = [entry for entry in entries if default_storage.exists(entry.path)]
+            if len(entries) > 1 and any(
+                not Command.stored_archive_digest_matches(entry.path, entry.digest)
+                for entry in existing
+            ):
+                held_urls.add(url)
+                continue
+            if existing:
+                entry = min(existing, key=lambda row: (not row.text_chars, row.pk))
+                checkpoint[url] = entry.pk, entry.digest, entry.text_chars
+            elif missing_originals is not None:
+                missing_originals[url] = entries
+            else:
+                held_urls.add(url)
+        for url in sorted(held_urls):
+            logger.warning("Stored publisher original placed on hold: %s", url)
+        return checkpoint
+
+    @staticmethod
+    def restore_archive_original(originals, content):
+        digest = sha1(content)
+        if not content.startswith(b"%PDF-") or any(row.digest != digest for row in originals):
+            raise InvalidDocumentError("Publisher bytes differ from the recorded native original")
+        paths = {entry.path for entry in originals}
+        for path in paths:
+            normalized = Path(path)
+            expected = {entry.pk for entry in originals if entry.path == path}
+            references = Opinion.objects.filter(local_path=path).values_list(
+                "pk", "sha1", "cluster__blocked", "cluster__date_blocked",
+                "cluster__docket__blocked", "cluster__docket__date_blocked",
+                "main_version_id",
+            )
+            if (
+                normalized.is_absolute() or ".." in normalized.parts
+                or not re.fullmatch(r"pdf/\d{4}/\d{2}/\d{2}/[^/]+[.]pdf", path, re.I)
+                or set(references) != {
+                    (pk, digest, False, None, False, None, None) for pk in expected
+                }
+            ):
+                raise InvalidDocumentError("Stored original path needs identity review")
+        for path in sorted(paths):
+            if not default_storage.exists(path):
+                if default_storage.save(path, ContentFile(content)) != path:
+                    raise InvalidDocumentError("Native storage could not restore the original path")
+            if not Command.stored_archive_digest_matches(path, digest):
+                raise InvalidDocumentError("Restored original digest does not match publisher bytes")
+        return min(originals, key=lambda row: (not row.text_chars, row.pk))
+
+    @staticmethod
+    def stored_archive_digest_matches(path, digest):
+        try:
+            with default_storage.open(path, "rb") as original:
+                body = original.read(16 * 1024 * 1024 + 1)
+        except FileNotFoundError:
+            return False
+        return len(body) <= 16 * 1024 * 1024 and sha1(body) == digest
+
+    @staticmethod
+    def archive_digest_already_held(item, court, digest):
+        copies = (
+            Opinion.objects.filter(sha1=digest)
+            .annotate(extraction_chars=Length(Trim("plain_text")))
+            .values_list(
+                "cluster__docket__court_id", "cluster__docket__docket_number",
+                "cluster__date_filed", "local_path", "extraction_chars",
+                "cluster__blocked", "cluster__date_blocked",
+                "cluster__docket__blocked", "cluster__docket__date_blocked",
+                "main_version_id",
+            )
+        )
+        found = False
+        for copy in copies.iterator(chunk_size=100):
+            (court_id, docket, filed, path, chars, cluster_blocked, cluster_date,
+             docket_blocked, docket_date, main_version) = copy
+            if (
+                (court_id, docket, filed)
+                != (court.pk, item["docket_numbers"], item["case_dates"])
+                or not path or not chars
+                or (cluster_blocked, cluster_date, docket_blocked, docket_date, main_version)
+                != (False, None, False, None, None)
+                or not default_storage.exists(path)
+                or not Command.stored_archive_digest_matches(path, digest)
+            ):
+                raise InvalidDocumentError("Publisher digest has an unverified stored identity")
+            found = True
+        return found
+
+    @staticmethod
+    def check_archive_docket_edition(site, item, court, edition_urls):
+        pattern = site.publisher_docket_family(item["docket_numbers"])
+        families = list(
+            Docket.objects.filter(court=court, docket_number__iregex=pattern)
+            .values_list("pk", "blocked", "date_blocked")[:2]
+        )
+        if len(families) > 1 or any(blocked or blocked_date for _, blocked, blocked_date in families):
+            raise InvalidDocumentError("Publisher docket family needs identity or access review")
+        if not families:
+            return
+        siblings = Opinion.objects.filter(
+            cluster__docket_id=families[0][0],
+            cluster__date_filed=item["case_dates"],
+        ).values_list("download_url", "cluster__blocked", "cluster__date_blocked")
+        if any(
+            url not in edition_urls or blocked or blocked_date
+            for url, blocked, blocked_date in siblings.iterator(chunk_size=100)
+        ):
+            raise InvalidDocumentError("Publisher docket has an unverified same-day edition")
 
     async def get_opinions_content(
         self, case_dict: dict, site, court, dup_checker, next_case_date

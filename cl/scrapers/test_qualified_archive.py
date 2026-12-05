@@ -1,0 +1,247 @@
+"""Regression controls for checkpoints in verified publisher archives."""
+
+from datetime import date
+from hashlib import sha1
+from io import BytesIO
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import AsyncMock, Mock, patch
+
+from django.core.management.base import CommandError
+from juriscraper.lib.exceptions import InvalidDocumentError
+
+from cl.scrapers.management.commands import cl_scrape_opinions as scraper
+
+
+COURT = SimpleNamespace(pk="delsuperct")
+FILED = date(2026, 12, 4)
+DOCKET = "N25C-12-316 MAA CCLD"
+URL = "https://courts.delaware.gov/opinions/download.aspx?id=404420"
+ALIAS = "http://courts.delaware.gov/Opinions/Download.aspx?id=404420"
+NEXT = URL.replace("404420", "404421")
+PDF = b"%PDF-1.7\nverified archive bytes\n"
+DIGEST = sha1(PDF).hexdigest()
+PUBLIC = (False, None, False, None, None)
+
+
+class Roster(list):
+    def publisher_original_aliases(self, url):
+        return (ALIAS,) if url == URL else (url,)
+
+
+def item(url=URL, docket=DOCKET):
+    return {"download_urls": url, "docket_numbers": docket, "case_dates": FILED}
+
+
+def queryset(rows):
+    query = Mock()
+    query.annotate.return_value = query
+    query.values_list.return_value = query
+    query.iterator.return_value = iter(rows)
+    return query
+
+
+def stored(url=URL, docket=DOCKET, pk=60, path="true.pdf", digest=DIGEST, flags=PUBLIC):
+    return (url, COURT.pk, docket, FILED, pk, digest, path, 100, *flags)
+
+
+class QualifiedArchiveTest(TestCase):
+    def archive_checkpoint(self, rows, *, originals=None):
+        query = queryset(rows)
+        held = set()
+        storage = Mock(
+            exists=Mock(return_value=True),
+            open=Mock(side_effect=lambda path, mode: BytesIO((originals or {}).get(path, PDF))),
+        )
+        with (
+            patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=query))) as opinion,
+            patch.object(scraper, "default_storage", storage),
+        ):
+            actual = scraper.Command.published_original_checkpoint(
+                Roster((item(), item(NEXT))), COURT, held_urls=held
+            )
+            self.assertIn(ALIAS, opinion.objects.filter.call_args.kwargs["download_url__in"])
+        return actual, held
+
+    def test_exact_public_aliases_count_once_after_actual_bytes_match(self):
+        result, holds = self.archive_checkpoint([
+            stored(), stored(ALIAS, pk=59, path="same.pdf"),
+        ])
+        self.assertEqual(result, {URL: (59, DIGEST, 100)})
+        self.assertEqual(holds, set())
+
+    def test_conflicting_or_private_original_blocks_only_its_publisher_row(self):
+        for conflict in (
+            stored(ALIAS, docket="another docket"),
+            stored(ALIAS, flags=(True, FILED, False, None, None)),
+            stored(ALIAS, path="mismatched.pdf"),
+        ):
+            with self.subTest(conflict=conflict):
+                result, holds = self.archive_checkpoint(
+                    [stored(), conflict, stored(NEXT, pk=61)],
+                    originals={"mismatched.pdf": b"different contents"},
+                )
+                self.assertEqual(result, {NEXT: (61, DIGEST, 100)})
+                self.assertEqual(holds, {URL})
+
+    def test_legacy_checkpoint_still_raises_on_conflict(self):
+        query = queryset([stored(docket="wrong docket")])
+        with patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=query))):
+            with self.assertRaises(CommandError):
+                scraper.Command.published_original_checkpoint([item()], COURT)
+
+    def test_digest_witness_must_be_current_public_and_share_exact_identity(self):
+        native = (COURT.pk, DOCKET, FILED, "true.pdf", 100, *PUBLIC)
+        storage = Mock(exists=Mock(return_value=True), open=Mock(side_effect=lambda *args: BytesIO(PDF)))
+        with patch.object(scraper, "default_storage", storage):
+            with patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=queryset([native])))):
+                self.assertTrue(scraper.Command.archive_digest_already_held(item(), COURT, DIGEST))
+            wrong = ("wrong court", *native[1:])
+            with patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=queryset([wrong])))):
+                with self.assertRaises(InvalidDocumentError):
+                    scraper.Command.archive_digest_already_held(item(), COURT, DIGEST)
+
+    def test_same_day_distinct_publisher_editions_coexist_without_releasing_holds(self):
+        site = SimpleNamespace(publisher_docket_family=lambda docket: docket.split()[0])
+        families = queryset([])
+        families.values_list.return_value = [(19, False, None)]
+        for siblings, inline_hold in (([(ALIAS, False, None)], False),
+                                      ([("provider-only", False, None)], True),
+                                      ([(ALIAS, True, FILED)], True)):
+            with (
+                self.subTest(siblings=siblings),
+                patch.object(scraper, "Docket", objects=Mock(filter=Mock(return_value=families))),
+                patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=queryset(siblings)))),
+            ):
+                if inline_hold:
+                    with self.assertRaises(InvalidDocumentError):
+                        scraper.Command.check_archive_docket_edition(site, item(NEXT), COURT, {URL, ALIAS, NEXT})
+                else:
+                    scraper.Command.check_archive_docket_edition(site, item(NEXT), COURT, {URL, ALIAS, NEXT})
+
+
+class QualifiedArchiveSweepTest(IsolatedAsyncioTestCase):
+    async def test_conflict_holds_do_not_stop_verified_new_rows(self):
+        known = item()
+        conflicting = item(NEXT)
+        new = item(URL.replace("404420", "404422"))
+        site = Roster((known, conflicting, new))
+        site.court_id = "juriscraper.opinions.united_states.state.delsuperct"
+        site.url = "https://courts.delaware.gov/publisher-example"
+        site.hash = "archive"
+        site.cookies = None
+        site.recheck_all_published_documents = True
+        site.checkpoint_published_originals = True
+        site.download_content = AsyncMock(return_value=PDF)
+        site.qualify_publisher_original = AsyncMock()
+        command = scraper.Command()
+
+        def checkpoint(_site, _court, *, puerto_rico_ledger, held_urls, missing_originals):
+            self.assertEqual(missing_originals, {})
+            self.assertFalse(puerto_rico_ledger)
+            held_urls.add(NEXT)
+            return {URL: (61, DIGEST, 30)}
+
+        with (
+            patch.object(scraper, "Court", objects=SimpleNamespace(aget=AsyncMock(return_value=COURT))),
+            patch.object(command, "published_original_checkpoint", side_effect=checkpoint),
+            patch.object(command, "archive_digest_already_held", return_value=False),
+            patch.object(command, "check_archive_docket_edition") as editions,
+            patch.object(command, "ingest_a_case", new_callable=AsyncMock) as ingest,
+            patch.object(scraper.DupChecker, "abort_by_url_hash", return_value=False),
+        ):
+            with self.assertRaisesRegex(CommandError, "1 opinion"):
+                await command.scrape_court(site)
+        self.assertEqual([call.args[0] for call in site.download_content.await_args_list], [new["download_urls"]])
+        site.qualify_publisher_original.assert_awaited_once_with(new, PDF)
+        self.assertEqual(editions.call_args.args[3], {URL, ALIAS, NEXT, new["download_urls"]})
+        ingest.assert_awaited_once()
+        self.assertEqual(ingest.await_args.args[0]["content"], PDF)
+
+
+    async def test_missing_file_restores_without_creating_a_duplicate_opinion(self):
+        site = Roster([item()])
+        site.court_id = "juriscraper.opinions.united_states.state.delsuperct"
+        site.url = URL
+        site.hash = "archive"
+        site.cookies = None
+        site.recheck_all_published_documents = True
+        site.checkpoint_published_originals = True
+        site.download_content = AsyncMock(return_value=PDF)
+        site.qualify_publisher_original = AsyncMock()
+        original = scraper.ArchiveOriginal(60, DIGEST, "pdf/2026/12/04/stored.pdf", 100)
+        command = scraper.Command()
+
+        def checkpoint(_site, _court, *, puerto_rico_ledger, held_urls, missing_originals):
+            self.assertFalse(puerto_rico_ledger)
+            self.assertEqual(held_urls, set())
+            missing_originals[URL] = [original]
+            return {}
+
+        with (
+            patch.object(scraper, "Court", objects=SimpleNamespace(aget=AsyncMock(return_value=COURT))),
+            patch.object(command, "published_original_checkpoint", side_effect=checkpoint),
+            patch.object(command, "restore_archive_original", return_value=original) as restore,
+            patch.object(command, "ingest_a_case", new_callable=AsyncMock) as ingest,
+            patch.object(scraper.DupChecker, "abort_by_url_hash", return_value=False),
+        ):
+            await command.scrape_court(site)
+        restore.assert_called_once_with([original], PDF)
+        ingest.assert_not_awaited()
+        site.qualify_publisher_original.assert_not_awaited()
+
+
+class OriginalRestorationTest(TestCase):
+    path = "pdf/2026/12/04/stored.pdf"
+
+    def test_missing_public_original_is_separate_from_privacy_hold(self):
+        copies = [
+            stored(path=self.path),
+            stored(NEXT, pk=61, path=self.path, flags=(True, FILED, False, None, None)),
+        ]
+        held = set()
+        missing = {}
+        with (
+            patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=queryset(copies)))),
+            patch.object(scraper, "default_storage", exists=Mock(return_value=False)),
+        ):
+            ready = scraper.Command.published_original_checkpoint(
+                Roster((item(), item(NEXT))), COURT,
+                held_urls=held, missing_originals=missing,
+            )
+        self.assertEqual(ready, {})
+        self.assertEqual(held, {NEXT})
+        self.assertEqual(missing, {URL: [scraper.ArchiveOriginal(60, DIGEST, self.path, 100)]})
+
+    def test_restore_keeps_the_exact_path_when_bytes_and_all_references_match(self):
+        original = scraper.ArchiveOriginal(60, DIGEST, self.path, 100)
+        row = (original.pk, DIGEST, *PUBLIC)
+        metadata = Mock()
+        metadata.values_list.return_value = [row]
+        storage = Mock(
+            exists=Mock(return_value=False), save=Mock(return_value=self.path),
+            open=Mock(side_effect=lambda *_: BytesIO(PDF)),
+        )
+        with (
+            patch.object(scraper, "default_storage", storage),
+            patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=metadata))),
+        ):
+            actual = scraper.Command.restore_archive_original([original], PDF)
+        self.assertEqual(actual, original)
+        path, content = storage.save.call_args.args
+        self.assertEqual(path, self.path)
+        self.assertEqual(content.read(), PDF)
+
+    def test_restore_refuses_changed_bytes_or_a_private_reference(self):
+        original = scraper.ArchiveOriginal(60, DIGEST, self.path, 100)
+        metadata = Mock()
+        metadata.values_list.return_value = [(original.pk, DIGEST, True, FILED, False, None, None)]
+        with (
+            patch.object(scraper, "default_storage") as storage,
+            patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=metadata))),
+        ):
+            with self.assertRaisesRegex(InvalidDocumentError, "differ from"):
+                scraper.Command.restore_archive_original([original], b"%PDF-1.7 changed")
+            with self.assertRaisesRegex(InvalidDocumentError, "identity review"):
+                scraper.Command.restore_archive_original([original], PDF)
+            storage.save.assert_not_called()
