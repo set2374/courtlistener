@@ -149,3 +149,75 @@ class NinthCircuitFeedTests(SimpleTestCase):
             await command.scrape_court(feed)
         self.assertEqual(seen, [item["download_urls"] for item in feed])
         promote.assert_not_called()
+
+    async def test_verified_edition_requires_both_exact_matches(self):
+        complete = b"%PDF-edition"
+        witness = "The court's exact stored text."
+        receipt = {
+            "publisher_sha256": scraper.sha256(complete),
+            "witness_id": 314,
+            "witness_sha1": "1" * 40,
+            "witness_text_sha256": scraper.sha256(witness),
+            "comparison_sha256": "2" * 64,
+        }
+        with (
+            patch.object(scraper, "ca9_edition_receipts", return_value={ORIGINAL: receipt}),
+            patch.object(scraper.Opinion.objects, "filter") as query,
+        ):
+            retrieved = query.return_value.values_list.return_value
+            retrieved.afirst = AsyncMock(return_value=witness)
+            self.assertFalse(
+                await scraper.ca9_matches_edition_receipt(
+                    ITEM, b"%PDF-later-changed-edition", {ORIGINAL, COMPANION}
+                )
+            )
+            query.assert_not_called()
+            self.assertTrue(
+                await scraper.ca9_matches_edition_receipt(
+                    ITEM, complete, {ORIGINAL, COMPANION}
+                )
+            )
+            self.assertEqual(query.call_args.kwargs["pk"], 314)
+            self.assertEqual(query.call_args.kwargs["download_url__in"], {ORIGINAL, COMPANION})
+            self.assertEqual(query.call_args.kwargs["cluster__date_filed"], FILED)
+            self.assertFalse(query.call_args.kwargs["cluster__blocked"])
+            self.assertFalse(query.call_args.kwargs["cluster__docket__blocked"])
+            self.assertTrue(query.call_args.kwargs["main_version__isnull"])
+            retrieved.afirst.return_value = "Changed witness text."
+            self.assertFalse(
+                await scraper.ca9_matches_edition_receipt(ITEM, complete, {ORIGINAL})
+            )
+            retrieved.afirst.return_value = None
+            self.assertFalse(
+                await scraper.ca9_matches_edition_receipt(ITEM, complete, {ORIGINAL})
+            )
+
+    def test_edition_receipt_format_rejects_untrusted_or_malformed_files(self):
+        from io import StringIO
+        from types import SimpleNamespace
+
+        valid = SimpleNamespace(st_mode=0o100444, st_uid=0, st_size=30)
+        body = '{"schema_version":1,"editions":{}}'
+        class Source(StringIO):
+            def fileno(self):
+                return 50
+
+        for text, metadata, expected in (
+            (body, valid, {}),
+            (body, SimpleNamespace(st_mode=0o100664, st_uid=0, st_size=30), None),
+            (body, SimpleNamespace(st_mode=0o100444, st_uid=1000, st_size=30), None),
+            ("{}", valid, None),
+            ('{"schema_version":1,"editions":{"https://example.com":{}}}', valid, None),
+        ):
+            scraper.ca9_edition_receipts.cache_clear()
+            self.addCleanup(scraper.ca9_edition_receipts.cache_clear)
+            with (
+                patch.dict(scraper.os.environ, {"LITIGUS_NATIVE_CA9_EDITION_RECEIPTS": "/verified.json"}),
+                patch("builtins.open", return_value=Source(text)),
+                patch.object(scraper.os, "fstat", return_value=metadata),
+            ):
+                if expected is None:
+                    with self.assertRaises(InvalidDocumentError):
+                        scraper.ca9_edition_receipts()
+                else:
+                    self.assertEqual(scraper.ca9_edition_receipts(), expected)

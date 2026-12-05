@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import signal
 import sys
@@ -6,8 +7,10 @@ import time
 import traceback
 import unicodedata
 from datetime import date
+from functools import cache
 from io import BytesIO
 from pathlib import Path
+from stat import S_ISREG
 from types import ModuleType
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
@@ -28,7 +31,7 @@ from sentry_sdk import capture_exception
 
 from cl import settings
 from cl.lib.command_utils import ScraperCommand, logger
-from cl.lib.crypto import sha1
+from cl.lib.crypto import sha1, sha256
 from cl.lib.decorators import retry
 from cl.lib.microservice_utils import microservice
 from cl.lib.string_utils import trunc
@@ -146,6 +149,72 @@ def ca9_decision_text(text):
     return " ".join(unicodedata.normalize("NFKC", text).split())
 
 
+@cache
+def ca9_edition_receipts():
+    """Load optional, operator-verified comparisons for the current sweep."""
+    path = os.environ.get("LITIGUS_NATIVE_CA9_EDITION_RECEIPTS")
+    if not path:
+        return {}
+    try:
+        with open(
+            path, encoding="utf-8",
+            opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
+        ) as source:
+            details = os.fstat(source.fileno())
+            if (
+                not S_ISREG(details.st_mode)
+                or details.st_uid != 0 or details.st_mode & 0o022
+                or details.st_size > 1024 * 1024
+            ):
+                raise ValueError("Edition receipt must be a bounded operator-owned file")
+            packet = json.load(source)
+        if packet.get("schema_version") != 1 or not isinstance(packet.get("editions"), dict):
+            raise ValueError("Unrecognized edition receipt format")
+        for url, receipt in packet["editions"].items():
+            if (
+                not CA9_DECISION_URL.fullmatch(url)
+                or type(receipt.get("witness_id")) is not int
+                or receipt["witness_id"] <= 0
+                or not re.fullmatch(r"[0-9a-f]{40}", receipt.get("witness_sha1", ""))
+                or any(
+                    not re.fullmatch(r"[0-9a-f]{64}", receipt.get(field, ""))
+                    for field in ("publisher_sha256", "witness_text_sha256", "comparison_sha256")
+                )
+            ):
+                raise ValueError("Invalid Ninth Circuit edition receipt")
+        return packet["editions"]
+    except (AttributeError, OSError, TypeError, ValueError) as exc:
+        raise InvalidDocumentError("Could not verify Ninth Circuit edition receipts") from exc
+
+
+async def ca9_matches_edition_receipt(item, content, companion_urls):
+    if item["precedential_statuses"] != "Published":
+        return False
+    receipt = ca9_edition_receipts().get(item["download_urls"])
+    if not receipt or receipt["publisher_sha256"] != sha256(content):
+        return False
+    text = await Opinion.objects.filter(
+        pk=receipt["witness_id"],
+        sha1=receipt["witness_sha1"],
+        download_url__in=companion_urls,
+        cluster__docket__court_id="ca9",
+        cluster__date_filed=item["case_dates"],
+        cluster__precedential_status="Published",
+        cluster__blocked=False,
+        cluster__date_blocked__isnull=True,
+        cluster__docket__blocked=False,
+        cluster__docket__date_blocked__isnull=True,
+        main_version__isnull=True,
+    ).values_list("plain_text", flat=True).afirst()
+    if not text or sha256(force_bytes(text)) != receipt["witness_text_sha256"]:
+        return False
+    logger.info(
+        "Ninth Circuit publication edition verified by receipt: %s (%s)",
+        item["download_urls"], receipt["comparison_sha256"],
+    )
+    return True
+
+
 async def ca9_covered_by_companion(item, content, digest):
     if await Opinion.objects.filter(sha1=digest).aexists():
         return False  # Use the native content-hash duplicate path.
@@ -164,6 +233,8 @@ async def ca9_covered_by_companion(item, content, digest):
     if not isinstance(text, str) or not text.strip():
         raise InvalidDocumentError("Ninth Circuit original has no extracted text")
     urls = ca9_companion_urls(text, published, item["case_dates"])
+    if await ca9_matches_edition_receipt(item, content, urls):
+        return True
     candidates = Opinion.objects.filter(
         download_url__in=urls,
         cluster__docket__court_id="ca9",
