@@ -68,6 +68,28 @@ class TransientOpinionSourceError(Exception):
 TRANSIENT_SOURCE_ERRORS = (httpx.TransportError, TransientOpinionSourceError)
 
 
+DELAWARE_CCLD = re.compile(
+    r"([A-Z][0-9]{2}C-[0-9]{2}-[0-9]{3})[ -]([A-Z]{3}) CCLD", re.I
+)
+
+
+def delaware_ccld_docket_key(docket):
+    match = DELAWARE_CCLD.fullmatch(docket or "")
+    return tuple(part.upper() for part in match.groups()) if match else None
+
+
+def archive_caption_words(caption):
+    return tuple(re.findall(r"\w+", harmonize(caption or "").casefold()))
+
+
+def delaware_alias_matches(official, stored, raw, official_caption, stored_caption):
+    key = delaware_ccld_docket_key(official)
+    return bool(
+        key and stored == raw and key == delaware_ccld_docket_key(stored)
+        and official_caption and archive_caption_words(stored_caption) == official_caption
+    )
+
+
 class ArchiveOriginal(NamedTuple):
     pk: int
     digest: str
@@ -501,13 +523,19 @@ class Command(ScraperCommand):
         )
         qualified_archive = callable(getattr(site, "qualify_publisher_original", None))
         archive_editions = {}
+        delaware_editions = {}
         if qualified_archive:
             for item in site:
                 url = item["download_urls"]
                 edition = (item["docket_numbers"], item["case_dates"])
-                archive_editions.setdefault(edition, set()).update(
-                    (url, *site.publisher_original_aliases(url))
-                )
+                aliases = (url, *site.publisher_original_aliases(url))
+                archive_editions.setdefault(edition, set()).update(aliases)
+                if court.pk == "delsuperct":
+                    docket_key = delaware_ccld_docket_key(edition[0])
+                    caption = archive_caption_words(item.get("case_names"))
+                    if docket_key and caption:
+                        case_day = (docket_key, edition[1], caption)
+                        delaware_editions.setdefault(case_day, set()).update(aliases)
         if resume_originals:
             checkpoint_options = {"puerto_rico_ledger": puerto_rico_ledger}
             if qualified_archive:
@@ -580,8 +608,14 @@ class Command(ScraperCommand):
                         held += 1
                         continue
                     edition = (item["docket_numbers"], item["case_dates"])
+                    edition_urls = archive_editions[edition]
+                    if court.pk == "delsuperct":
+                        docket_key = delaware_ccld_docket_key(edition[0])
+                        caption = archive_caption_words(item.get("case_names"))
+                        case_day = (docket_key, edition[1], caption)
+                        edition_urls = edition_urls | delaware_editions.get(case_day, set())
                     resolved_docket = await sync_to_async(self.check_archive_docket_edition)(
-                        site, item, court, archive_editions[edition]
+                        site, item, court, edition_urls
                     )
                     item = dict(item, content=content)
                 elif puerto_rico_ledger:
@@ -778,9 +812,16 @@ class Command(ScraperCommand):
             )
         )
         if held_urls is not None:
+            captions = {}
+            if court.pk == "delsuperct":
+                captions = {
+                    item["download_urls"]: archive_caption_words(item.get("case_names"))
+                    for item in items
+                    if delaware_ccld_docket_key(item["docket_numbers"])
+                }
             return Command.qualified_archive_checkpoint(
                 matches.iterator(chunk_size=500), lookup_urls, expected,
-                court.pk, held_urls, missing_originals,
+                court.pk, held_urls, missing_originals, captions,
             )
         checkpoint = {}
         public_files = {}
@@ -832,19 +873,37 @@ class Command(ScraperCommand):
 
     @staticmethod
     def qualified_archive_checkpoint(
-        matches, lookup_urls, expected, court_id, held_urls, missing_originals
+        matches, lookup_urls, expected, court_id, held_urls, missing_originals, captions=None
     ):
         copies: dict[str, list[ArchiveOriginal]] = {}
         for row in matches:
             stored_url, stored_court, docket, filed, pk, digest, path, chars, *flags = row
             url = lookup_urls[stored_url]
+            official, official_date = expected[url]
             if (
-                stored_court != court_id or expected[url] != (docket, filed)
+                stored_court != court_id or filed != official_date
                 or not re.fullmatch(r"[0-9a-f]{40}", digest or "")
                 or not path or flags != [False, None, False, None, None]
             ):
                 held_urls.add(url)
                 continue
+            if official != docket:
+                caption = (captions or {}).get(url)
+                key = delaware_ccld_docket_key(official) if caption else None
+                if (
+                    court_id != "delsuperct" or not key
+                    or key != delaware_ccld_docket_key(docket)
+                ):
+                    held_urls.add(url)
+                    continue
+                details = Opinion.objects.filter(pk=pk).values_list(
+                    "cluster__docket__docket_number_raw", "cluster__docket__case_name"
+                ).first()
+                if not details or not delaware_alias_matches(
+                    official, docket, details[0], caption, details[1]
+                ):
+                    held_urls.add(url)
+                    continue
             copies.setdefault(url, []).append(ArchiveOriginal(pk, digest, path, chars))
 
         checkpoint = {}
@@ -956,19 +1015,29 @@ class Command(ScraperCommand):
         if not families:
             return
         selected = None
+        official = item["docket_numbers"]
         if len(families) > 1:
-            official = item["docket_numbers"]
             exact = [
                 docket for docket in families
                 if docket.docket_number == docket.docket_number_raw == official
             ]
             if court.pk != "delsuperct" or len(exact) != 1:
                 raise InvalidDocumentError("Publisher docket family needs identity or access review")
-            caption = re.findall(r"\w+", harmonize(item.get("case_names", "")).casefold())
-            saved_caption = re.findall(r"\w+", harmonize(exact[0].case_name).casefold())
+            caption = archive_caption_words(item.get("case_names"))
+            saved_caption = archive_caption_words(exact[0].case_name)
             if not caption or caption != saved_caption:
                 raise InvalidDocumentError("Publisher docket family needs identity or access review")
             selected = exact[0]
+        elif court.pk == "delsuperct" and official != families[0].docket_number:
+            docket = families[0]
+            key = delaware_ccld_docket_key(official)
+            if key and key == delaware_ccld_docket_key(docket.docket_number):
+                caption = archive_caption_words(item.get("case_names"))
+                if not delaware_alias_matches(
+                    official, docket.docket_number, docket.docket_number_raw, caption, docket.case_name
+                ):
+                    raise InvalidDocumentError("Publisher docket family needs identity or access review")
+                selected = docket
         siblings = Opinion.objects.filter(
             cluster__docket_id__in=[docket.pk for docket in families],
             cluster__date_filed=item["case_dates"],

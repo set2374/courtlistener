@@ -55,3 +55,22 @@ Root-Cause Review:
 - Fix strategy: Check every family member for restrictions and every same-day native opinion before using the selected docket. Preserve the selected docket's existing identity and metadata.
 - Regression test: Cover the exact-caption case, multiple exact rows, party order, other courts, a blocked alias, and a same-day edition bound to a different docket. Verify the selection is passed to the existing writer.
 - Blast radius: Only the Delaware Superior archive's opt-in docket binding. Source URL, precedent status, privacy policy, and provider promotion remain governed by the existing checks.
+
+### Delaware CCLD same-day editions
+
+Native-Code-First Review:
+- Need: Ingest complete sets of verified same-day CCLD decisions when a publisher separates the judge tag with a hyphen in one row and a space in another.
+- Search: Reviewed `cl/scrapers/management/commands/cl_scrape_opinions.py` and `cl/scrapers/utils.py`, and inspected the installed source engine's Delaware `juriscraper/opinions/united_states/state/delsuperct.py` package and its public archive receipts on EX131.
+- Native option: Reuse the archive edition grouping, native singleton docket resolution, stored original checkpoint, privacy guards, and existing writer.
+- Gap: The edition key contains the literal catalogue docket, so both spellings can separate decisions of the same case.
+- Decision: Extend the current grouping for fully specified CCLD dockets with identical complete ordered captions and dates. Require matching native display and raw identifiers before using an existing alias.
+- Duplication check: No second writer, docket merge, source parser, or archive.
+
+Root-Cause Review:
+- Symptom: A qualified Delaware opinion was held while two prior originals for the same published case and date were already present.
+- Root cause: The source docket uses a different separator before the same three judge initials. The exact archive edition invariant did not distinguish this narrow notation from a conflicting docket identifier.
+- Evidence: `delaware-same-day-evidence.QSGwDXna` contains all three verified publisher originals and the corresponding native docket and edition checks.
+- Scope: The affected class is Delaware Superior CCLD cases with a complete civil identifier, exact judge initials, ordered caption parties and decision date. Counterexamples include duplicate docket families, protected siblings, mismatched captions and unlisted editions.
+- Fix strategy: Preserve the source identity invariant by using complete docket and caption fields to link the two published spellings. Resolve the unique verified existing docket through the same-day checks, then bind its checkpoint to the same publisher URL, date and physical digest.
+- Regression test: Unit tests cover the stored original, conflicting raw docket and caption, protected sibling, and edition outside the publisher register. A read-only production replay checks the complete same-day cohort.
+- Blast radius: The controller change affects only the qualified Delaware archive path. Keep prior digest authorization, existing privacy holds and the rollback controller.
