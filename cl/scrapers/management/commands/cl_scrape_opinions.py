@@ -444,7 +444,9 @@ class Command(ScraperCommand):
         court = await Court.objects.aget(pk=court_str)
 
         puerto_rico_ledger = site.court_id == PUERTO_RICO_LEDGER
-        audit_originals = full_crawl
+        audit_originals = full_crawl or getattr(
+            site, "audit_checkpoint_originals", False
+        )
         full_crawl = full_crawl or puerto_rico_ledger or getattr(
             site, "recheck_all_published_documents", False
         )
@@ -906,6 +908,12 @@ class Command(ScraperCommand):
                 raise TransientOpinionSourceError(str(exc)) from exc
             raise
         await self.scrape_court(site, options["full_crawl"])
+        held_originals = getattr(site, "publisher_original_hold_count", 0)
+        if held_originals:
+            raise CommandError(
+                f"{site.court_id}: {held_originals} publisher row(s) "
+                "held without a verified original"
+            )
 
     def handle(self, *args, **options):
         super().handle(*args, **options)
