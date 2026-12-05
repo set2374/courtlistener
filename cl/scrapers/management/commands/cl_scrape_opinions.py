@@ -4,7 +4,9 @@ import signal
 import sys
 import time
 import traceback
+import unicodedata
 from datetime import date
+from io import BytesIO
 from pathlib import Path
 from types import ModuleType
 from typing import Any, NamedTuple
@@ -28,6 +30,7 @@ from cl import settings
 from cl.lib.command_utils import ScraperCommand, logger
 from cl.lib.crypto import sha1
 from cl.lib.decorators import retry
+from cl.lib.microservice_utils import microservice
 from cl.lib.string_utils import trunc
 from cl.people_db.lookup_utils import lookup_judges_by_messy_str
 from cl.scrapers.DupChecker import DupChecker
@@ -71,6 +74,115 @@ TRANSIENT_SOURCE_ERRORS = (httpx.TransportError, TransientOpinionSourceError)
 DELAWARE_CCLD = re.compile(
     r"([A-Z][0-9]{2}C-[0-9]{2}-[0-9]{3})[ -]([A-Z]{3}) CCLD", re.I
 )
+
+
+CA9_FEEDS = frozenset(
+    f"juriscraper.opinions.united_states.federal_appellate.ca9_{suffix}"
+    for suffix in ("p", "u")
+)
+CA9_DECISION_URL = re.compile(
+    r"https://cdn\.ca9\.uscourts\.gov/datastore/(?P<stream>opinions|memoranda)/"
+    r"(?P<day>[0-9]{4}/[0-9]{2}/[0-9]{2})/(?P<docket>[0-9]{2}-[0-9]+)\.pdf"
+)
+CA9_DOCKET = re.compile(r"[0-9]{2}-[0-9]+")
+CA9_CAPTION_DOCKETS = re.compile(
+    r"(?m)(?:^|[ \t]{2,})Nos?\.[ \t]+(?P<numbers>[0-9]{2}-[0-9]+"
+    r"(?:[ \t]*(?:&|,|and)[ \t]*[0-9]{2}-[0-9]+)*)"
+)
+CA9_COUNSEL = re.compile(
+    r"(?ms)^[ \t]*COUNSEL[ \t]*\n(?P<entries>.{1,4000}?)"
+    r"(?=^[ \t]*(?:OPINION|ORDER)[ \t]*$)"
+)
+
+
+def ca9_companion_urls(text, published, filed):
+    """Read only the appellate docket column in the official PDF caption."""
+    caption = "\f".join(text[:8500].split("\f")[:4])
+    heading = " ".join(caption[:1200].split()).upper()
+    if not all(
+        phrase in heading
+        for phrase in ("UNITED STATES COURT OF APPEALS", "FOR THE NINTH CIRCUIT")
+    ):
+        raise InvalidDocumentError("Ninth Circuit decision lacks its court heading")
+    if ("NOT FOR PUBLICATION" in heading) != (published["stream"] == "memoranda"):
+        raise InvalidDocumentError("Ninth Circuit decision conflicts with its publication stream")
+    boundary = re.search(r"(?mi)^[ \t]*Before:", caption)
+    if not boundary:
+        raise InvalidDocumentError(
+            "Ninth Circuit decision lacks its cover panel line"
+        )
+    caption = caption[:boundary.start()]
+    date_stamp = (
+        rf"\bFILED\b[\s\S]{{0,120}}?\b(?:{filed:%B}|{filed:%b})\.?\s+"
+        rf"0?{filed.day},?\s+{filed.year}\b"
+    )
+    if not re.search(date_stamp, caption, re.IGNORECASE):
+        raise InvalidDocumentError(
+            "Ninth Circuit decision lacks its published filing date"
+        )
+    docket_numbers = {
+        docket
+        for found in CA9_CAPTION_DOCKETS.finditer(caption)
+        for docket in CA9_DOCKET.findall(found["numbers"])
+    }
+    if published["docket"] not in docket_numbers:
+        raise InvalidDocumentError("Ninth Circuit decision lacks its published appellate docket")
+    source = "https://cdn.ca9.uscourts.gov/datastore"
+    return {
+        f"{source}/{published['stream']}/{published['day']}/{docket}.pdf"
+        for docket in docket_numbers
+    }
+
+
+def ca9_decision_text(text):
+    """Compare an entire decision, disregarding a separately headed counsel list."""
+    # The court may correct its list of appearances without reissuing the decision.
+    # Keep the rest of the rendering, including the summary and every opinion.
+    text = CA9_COUNSEL.sub("COUNSEL\n", text, count=1)
+    return " ".join(unicodedata.normalize("NFKC", text).split())
+
+
+async def ca9_covered_by_companion(item, content, digest):
+    if await Opinion.objects.filter(sha1=digest).aexists():
+        return False  # Use the native content-hash duplicate path.
+    published = CA9_DECISION_URL.fullmatch(item["download_urls"])
+    if (
+        not published or published["docket"] != item["docket_numbers"]
+        or published["day"] != item["case_dates"].strftime("%Y/%m/%d")
+    ):
+        raise InvalidDocumentError("Unexpected Ninth Circuit decision URL")
+    with BytesIO(content) as original:
+        extraction = await microservice("document-extract", file=original, file_type="pdf")
+    extraction.raise_for_status()
+    text = extraction.json().get("content")
+    if not isinstance(text, str) or not text.strip():
+        raise InvalidDocumentError("Ninth Circuit original has no extracted text")
+    urls = ca9_companion_urls(text, published, item["case_dates"])
+    candidates = Opinion.objects.filter(
+        download_url__in=urls,
+        cluster__docket__court_id="ca9",
+        cluster__date_filed=item["case_dates"],
+        cluster__precedential_status=item["precedential_statuses"],
+        main_version__isnull=True,
+    ).values_list(
+        "download_url", "cluster__docket__docket_number", "plain_text",
+        "cluster__blocked", "cluster__date_blocked",
+        "cluster__docket__blocked", "cluster__docket__date_blocked",
+    )
+    expected = ca9_decision_text(text)
+    found_other_release = False
+    async for url, docket, stored, *restrictions in candidates:
+        found_other_release = True
+        if (
+            CA9_DECISION_URL.fullmatch(url)["docket"] == docket
+            and not any(restrictions)
+            and stored
+            and ca9_decision_text(stored) == expected
+        ):
+            return True
+    if found_other_release:
+        raise InvalidDocumentError("Ninth Circuit companion original requires edition verification")
+    return False
 
 
 def delaware_ccld_docket_key(docket):
@@ -497,8 +609,11 @@ class Command(ScraperCommand):
         audit_originals = full_crawl or getattr(
             site, "audit_checkpoint_originals", False
         )
-        full_crawl = full_crawl or puerto_rico_ledger or getattr(
-            site, "recheck_all_published_documents", False
+        full_crawl = (
+            full_crawl
+            or puerto_rico_ledger
+            or site.court_id in CA9_FEEDS
+            or getattr(site, "recheck_all_published_documents", False)
         )
         dup_checker = DupChecker(court, full_crawl=full_crawl)
         if await sync_to_async(dup_checker.abort_by_url_hash)(
@@ -1115,6 +1230,15 @@ class Command(ScraperCommand):
                     "lookup_value": sha1_hash,
                     "lookup_by": "sha1",
                 }
+
+            if site.court_id in CA9_FEEDS and await ca9_covered_by_companion(
+                case_dict, content, sha1_hash
+            ):
+                logger.info(
+                    "Ninth Circuit companion decision already held: %s",
+                    metadata["download_urls"],
+                )
+                raise SingleDuplicateError(logger=logger)
 
             # Duplicates will raise errors
             try:
