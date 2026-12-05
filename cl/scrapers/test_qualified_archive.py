@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
 
+from django.core.files.base import ContentFile
 from django.core.management.base import CommandError
 from juriscraper.lib.exceptions import InvalidDocumentError
 
@@ -83,6 +84,14 @@ class QualifiedArchiveTest(TestCase):
                 )
                 self.assertEqual(result, {NEXT: (61, DIGEST, 100)})
                 self.assertEqual(holds, {URL})
+
+    def test_single_reference_with_different_physical_bytes_is_held(self):
+        result, holds = self.archive_checkpoint(
+            [stored(), stored(NEXT, pk=61, path="right.pdf")],
+            originals={"true.pdf": b"a different public original"},
+        )
+        self.assertEqual(result, {NEXT: (61, DIGEST, 100)})
+        self.assertEqual(holds, {URL})
 
     def test_legacy_checkpoint_still_raises_on_conflict(self):
         query = queryset([stored(docket="wrong docket")])
@@ -245,3 +254,39 @@ class OriginalRestorationTest(TestCase):
             with self.assertRaisesRegex(InvalidDocumentError, "identity review"):
                 scraper.Command.restore_archive_original([original], PDF)
             storage.save.assert_not_called()
+
+
+class QualifiedArchiveFileTest(TestCase):
+    def allocate(self, url, *, reserved=False, present=False, body=PDF):
+        storage = Mock(
+            exists=Mock(return_value=present),
+            save=Mock(side_effect=lambda path, *args, **kwargs: path),
+            open=Mock(side_effect=lambda *_: BytesIO(body)),
+        )
+        field = Mock(storage=storage, max_length=100)
+        field.generate_filename.side_effect = lambda _, name: f"pdf/2026/12/04/{name}"
+        opinion = SimpleNamespace(download_url=url, sha1=DIGEST, local_path=SimpleNamespace(field=field))
+        query = Mock(exists=Mock(return_value=reserved))
+        with (
+            patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=query))),
+            patch.object(scraper, "default_storage", storage),
+        ):
+            scraper.save_qualified_archive_file(opinion, ContentFile(PDF))
+        return opinion.local_path, storage
+
+    def test_distinct_publisher_originals_get_distinct_native_paths(self):
+        first, storage = self.allocate(URL)
+        second, _ = self.allocate(NEXT)
+        self.assertNotEqual(first, second)
+        self.assertTrue(first.startswith("pdf/2026/12/04/archive-"))
+        self.assertEqual(storage.save.call_args.args[0], first)
+
+    def test_missing_but_referenced_path_cannot_be_reused(self):
+        with self.assertRaisesRegex(InvalidDocumentError, "native reference"):
+            self.allocate(URL, reserved=True)
+
+    def test_interrupted_write_is_reused_only_when_the_exact_bytes_match(self):
+        _, storage = self.allocate(URL, present=True)
+        storage.save.assert_not_called()
+        with self.assertRaisesRegex(InvalidDocumentError, "bytes do not match"):
+            self.allocate(URL, present=True, body=b"the wrong original")

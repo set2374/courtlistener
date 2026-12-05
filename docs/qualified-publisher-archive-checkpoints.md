@@ -16,3 +16,21 @@ Root-Cause Review:
 - Fix strategy: Enforce the publisher identity and original-byte invariant. Resolve scoped aliases, count exact public copies once after verifying the stored original when multiple copies exist, keep conflicts on hold, restore an absent exact public original only if its current publisher bytes and all existing path references agree, compare new original hashes, and allow distinct same-day publisher originals only when their existing editions belong to the same verified docket family.
 - Regression test: The unit test in cl/scrapers/test_qualified_archive.py exercises exact alias control, byte conflicts, held private copies, original-file restoration and refusal, unrelated same-day editions, and continuation after a single unresolved record. The existing Puerto Rico and original-qualification tests also exercise the shared controller.
 - Blast radius: The opt-in source keeps eligible writes while reporting a failing source verdict for holds. Roll back the exact shared command under the same writer locks. Never release privacy restrictions, move provider watermarks or recreate historical vectors.
+### Reserve a distinct file for each qualified original
+
+Native-Code-First Review:
+- Need: Store a new verified original without occupying a missing file still referenced by an older opinion.
+- Search: Reviewed the native `make_objects`, `Opinion.local_path`, `make_upload_path`, and incrementing storage allocator.
+- Native option: Keep Django's existing name generation and storage operations. Use the verified publisher URL and digest to name the file and check the native opinion references before saving.
+- Gap: The display-name allocator checks whether a physical filename exists. It cannot see a database reference whose file is missing.
+- Decision: Give the opt-in qualified archive an identity-derived filename and check the exact file digest on checkpoint reads.
+- Duplication check: The existing native writer, storage backend, and checkpoint still own the files. No new storage location or loader is introduced.
+
+Root-Cause Review:
+- Symptom: A Delaware replay assigned the same file path to two independent signed orders and a later checkpoint could accept the older reference on the strength of file existence.
+- Root cause: The existing storage allocator checked file existence without consulting persisted `local_path` references, while a single checkpoint reference was not digest-checked.
+- Evidence: EX131 observed opinions 11146124 and 2147449739 sharing the display-name path with different recorded SHA-1 digests. The old path was absent before the replay. The new verified file matches opinion 2147449739 only.
+- Scope: The opt-in qualified publisher archive. All other native file naming continues through the existing storage path. Exact files left after an interrupted archive write can be reused by digest.
+- Fix strategy: Resolve an archive filename through the native FileField using publisher URL and content digest. Refuse a conflicting row or file, and verify every candidate checkpoint's actual file digest.
+- Regression test: Verify distinct archive names, rejection of a missing database-reserved path, exact interrupted-write reuse, rejection of a conflicting object, and a single stale reference with different physical bytes.
+- Blast radius: Only qualified archive file writes and the archive checkpoint. A recovery retains all database identities and the verified bytes as it moves a conflicting new file to its own path.

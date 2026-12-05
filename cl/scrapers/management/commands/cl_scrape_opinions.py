@@ -116,6 +116,7 @@ def make_objects(
     opinions_content: list[tuple[dict, bytes, str]],
     *,
     resolved_docket: Docket | None = None,
+    qualified_archive_storage: bool = False,
 ) -> tuple[
     Docket,
     list[Opinion],
@@ -234,12 +235,31 @@ def make_objects(
         extension = get_extension(content)
         file_name = trunc(item["case_names"].lower(), 75) + extension
         opinion.file_with_date = cluster.date_filed
-        opinion.local_path.save(file_name, cf, save=False)
+        if qualified_archive_storage:
+            save_qualified_archive_file(opinion, cf)
+        else:
+            opinion.local_path.save(file_name, cf, save=False)
         check_duplicate_ingestion(opinion.local_path.name)
 
         opinions.append(opinion)
 
     return docket, opinions, cluster, citations, originating_court_info
+
+
+def save_qualified_archive_file(opinion: Opinion, content: ContentFile) -> None:
+    """Allocate the native path by publisher identity and bytes, not the caption."""
+    field = opinion.local_path.field
+    identity = sha1(force_bytes(f"{opinion.download_url}:{opinion.sha1}"))
+    path = field.generate_filename(opinion, f"archive-{identity}.pdf")
+    if Opinion.objects.filter(local_path=path).exists():
+        raise InvalidDocumentError("Publisher original path already has a native reference")
+    if not field.storage.exists(path):
+        saved = field.storage.save(path, content, max_length=field.max_length)
+        if saved != path:
+            raise InvalidDocumentError("Native storage could not reserve the original path")
+    if not Command.stored_archive_digest_matches(path, opinion.sha1):
+        raise InvalidDocumentError("Archive storage bytes do not match the publisher original")
+    opinion.local_path = path
 
 
 @transaction.atomic
@@ -833,7 +853,7 @@ class Command(ScraperCommand):
                 held_urls.add(url)
                 continue
             existing = [entry for entry in entries if default_storage.exists(entry.path)]
-            if len(entries) > 1 and any(
+            if any(
                 not Command.stored_archive_digest_matches(entry.path, entry.digest)
                 for entry in existing
             ):
@@ -1059,7 +1079,8 @@ class Command(ScraperCommand):
             citations,
             originating_court_info,
         ) = await sync_to_async(make_objects)(
-            item, child_court or court, opinions_content
+            item, child_court or court, opinions_content,
+            qualified_archive_storage=callable(getattr(site, "qualify_publisher_original", None)),
         )
 
         await sync_to_async(save_everything)(
