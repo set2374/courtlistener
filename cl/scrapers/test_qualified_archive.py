@@ -46,6 +46,11 @@ def stored(url=URL, docket=DOCKET, pk=60, path="true.pdf", digest=DIGEST, flags=
     return (url, COURT.pk, docket, FILED, pk, digest, path, 100, *flags)
 
 
+def native_docket(pk, number=DOCKET, caption="Tilton v. Stila Styles, LLC", *, blocked=False):
+    return SimpleNamespace(pk=pk, docket_number=number, docket_number_raw=number,
+                           case_name=caption, blocked=blocked, date_blocked=None)
+
+
 class QualifiedArchiveTest(TestCase):
     def archive_checkpoint(self, rows, *, originals=None):
         query = queryset(rows)
@@ -112,11 +117,10 @@ class QualifiedArchiveTest(TestCase):
 
     def test_same_day_distinct_publisher_editions_coexist_without_releasing_holds(self):
         site = SimpleNamespace(publisher_docket_family=lambda docket: docket.split()[0])
-        families = queryset([])
-        families.values_list.return_value = [(19, False, None)]
-        for siblings, inline_hold in (([(ALIAS, False, None)], False),
-                                      ([("provider-only", False, None)], True),
-                                      ([(ALIAS, True, FILED)], True)):
+        families = Mock(only=Mock(return_value=[native_docket(19)]))
+        for siblings, inline_hold in (([(ALIAS, False, None, 19)], False),
+                                      ([("provider-only", False, None, 19)], True),
+                                      ([(ALIAS, True, FILED, 19)], True)):
             with (
                 self.subTest(siblings=siblings),
                 patch.object(scraper, "Docket", objects=Mock(filter=Mock(return_value=families))),
@@ -127,6 +131,42 @@ class QualifiedArchiveTest(TestCase):
                         scraper.Command.check_archive_docket_edition(site, item(NEXT), COURT, {URL, ALIAS, NEXT})
                 else:
                     scraper.Command.check_archive_docket_edition(site, item(NEXT), COURT, {URL, ALIAS, NEXT})
+
+    def test_docket_family_can_bind_the_only_exact_docket_with_matching_caption(self):
+        site = SimpleNamespace(publisher_docket_family=lambda docket: docket.split()[0])
+        selected = native_docket(19)
+        alias = native_docket(20, DOCKET.rsplit(" ", 1)[0])
+        document = dict(item(), case_names="Tilton et al. v. Stila Styles, LLC")
+        families = Mock(only=Mock(return_value=[selected, alias]))
+        with (
+            patch.object(scraper, "Docket", objects=Mock(filter=Mock(return_value=families))),
+            patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=queryset([])))) as opinion,
+        ):
+            self.assertIs(scraper.Command.check_archive_docket_edition(site, document, COURT, {URL}), selected)
+            self.assertEqual(opinion.objects.filter.call_args.kwargs["cluster__docket_id__in"], [19,20])
+
+    def test_docket_family_requires_unique_number_and_complete_caption(self):
+        site = SimpleNamespace(publisher_docket_family=lambda docket: docket.split()[0])
+        selected = native_docket(19)
+        alias = native_docket(20, DOCKET.rsplit(" ", 1)[0])
+        document = dict(item(), case_names="Tilton v. Stila Styles, LLC")
+        controls = (
+            ([selected, native_docket(20)], document, COURT, []),
+            ([selected, alias], dict(document, case_names="Other Party v. Stila Styles, LLC"), COURT, []),
+            ([selected, alias], dict(document, case_names="Stila Styles, LLC v. Tilton"), COURT, []),
+            ([selected, native_docket(20, alias.docket_number, blocked=True)], document, COURT, []),
+            ([selected, alias], document, COURT, [(URL, False, None, 20)]),
+            ([selected, alias], document, SimpleNamespace(pk="othercourt"), []),
+        )
+        for family, source, court, editions in controls:
+            family_query = Mock(only=Mock(return_value=family))
+            with (
+                self.subTest(family=family, source=source, court=court, editions=editions),
+                patch.object(scraper, "Docket", objects=Mock(filter=Mock(return_value=family_query))),
+                patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=queryset(editions)))),
+            ):
+                with self.assertRaises(InvalidDocumentError):
+                    scraper.Command.check_archive_docket_edition(site, source, court, {URL})
 
 
 class QualifiedArchiveSweepTest(IsolatedAsyncioTestCase):
@@ -144,6 +184,7 @@ class QualifiedArchiveSweepTest(IsolatedAsyncioTestCase):
         site.download_content = AsyncMock(return_value=PDF)
         site.qualify_publisher_original = AsyncMock()
         command = scraper.Command()
+        verified_docket = native_docket(19)
 
         def checkpoint(_site, _court, *, puerto_rico_ledger, held_urls, missing_originals):
             self.assertEqual(missing_originals, {})
@@ -155,7 +196,7 @@ class QualifiedArchiveSweepTest(IsolatedAsyncioTestCase):
             patch.object(scraper, "Court", objects=SimpleNamespace(aget=AsyncMock(return_value=COURT))),
             patch.object(command, "published_original_checkpoint", side_effect=checkpoint),
             patch.object(command, "archive_digest_already_held", return_value=False),
-            patch.object(command, "check_archive_docket_edition") as editions,
+            patch.object(command, "check_archive_docket_edition", return_value=verified_docket) as editions,
             patch.object(command, "ingest_a_case", new_callable=AsyncMock) as ingest,
             patch.object(scraper.DupChecker, "abort_by_url_hash", return_value=False),
         ):
@@ -166,6 +207,7 @@ class QualifiedArchiveSweepTest(IsolatedAsyncioTestCase):
         self.assertEqual(editions.call_args.args[3], {URL, ALIAS, NEXT, new["download_urls"]})
         ingest.assert_awaited_once()
         self.assertEqual(ingest.await_args.args[0]["content"], PDF)
+        self.assertIs(ingest.await_args.kwargs["resolved_docket"], verified_docket)
 
 
     async def test_missing_file_restores_without_creating_a_duplicate_opinion(self):

@@ -34,3 +34,24 @@ Root-Cause Review:
 - Fix strategy: Resolve an archive filename through the native FileField using publisher URL and content digest. Refuse a conflicting row or file, and verify every candidate checkpoint's actual file digest.
 - Regression test: Verify distinct archive names, rejection of a missing database-reserved path, exact interrupted-write reuse, rejection of a conflicting object, and a single stale reference with different physical bytes.
 - Blast radius: Only qualified archive file writes and the archive checkpoint. A recovery retains all database identities and the verified bytes as it moves a conflicting new file to its own path.
+
+### Exact Delaware docket and caption within a docket family
+
+Native-Code-First Review:
+
+- Need: Ingest a verified public original when only one native docket has both the literal publisher docket and the same ordered caption.
+- Search: Reviewed `check_archive_docket_edition`, `get_existing_docket`, `make_objects(resolved_docket=...)`, native caption harmonization, and the EX131 roster and docket readbacks.
+- Native option: Use the writer's existing resolved-docket option and its native caption harmonizer. Keep the native storage, extraction, and index path.
+- Gap: The archive check treats every repeated docket token as indeterminate even when a single native docket matches the complete identity. The ordinary lookup chooses a row when several raw identifiers match.
+- Decision: Admit only the Delaware cases with one exact raw and display docket, an exact ordered caption after native normalization, and a public family with no incompatible same-day version. Pass that explicit docket to the normal writer.
+- Duplication check: No new docket resolution service, storage path, or native import pipeline is added.
+
+Root-Cause Review:
+
+- Symptom: Verified public orders 398350 and 383580 stayed held because other native dockets share their numeric tokens.
+- Root cause: A count of token matches does not establish whether the full official docket number and parties identify one native row.
+- Evidence: Delaware register and original 398350 identify River Valley Ingredients and American Proteins at N19C-12-160 PRW CCLD, native docket 70691760. The similar numeric docket 60223116 is a different case. Original 383580 identifies Tilton and Stila Styles at N23C-02-088 SKR CCLD, native docket 71279980. Its shorter docket alias is a different native record. Neither family has a conflicting opinion on the original's date.
+- Scope: Only the qualified Delaware Superior archive. Multiple exact rows, reversed or mismatching parties, unknown or restricted records, and other same-day versions stay held.
+- Fix strategy: Check every family member for restrictions and every same-day native opinion before using the selected docket. Preserve the selected docket's existing identity and metadata.
+- Regression test: Cover the exact-caption case, multiple exact rows, party order, other courts, a blocked alias, and a same-day edition bound to a different docket. Verify the selection is passed to the existing writer.
+- Blast radius: Only the Delaware Superior archive's opt-in docket binding. Source URL, precedent status, privacy policy, and provider promotion remain governed by the existing checks.

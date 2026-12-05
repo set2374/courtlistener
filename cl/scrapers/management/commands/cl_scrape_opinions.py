@@ -21,7 +21,7 @@ from django.db.models.functions import Length, Substr, Trim
 from django.utils.encoding import force_bytes
 from juriscraper.lib.exceptions import BadContentError, InvalidDocumentError
 from juriscraper.lib.importer import build_module_list
-from juriscraper.lib.string_utils import CaseNameTweaker
+from juriscraper.lib.string_utils import CaseNameTweaker, harmonize
 from sentry_sdk import capture_exception
 
 from cl import settings
@@ -555,6 +555,7 @@ class Command(ScraperCommand):
             except IndexError:
                 next_date = None
 
+            resolved_docket = None
             try:
                 if qualified_archive:
                     content = await site.download_content(
@@ -579,7 +580,7 @@ class Command(ScraperCommand):
                         held += 1
                         continue
                     edition = (item["docket_numbers"], item["case_dates"])
-                    await sync_to_async(self.check_archive_docket_edition)(
+                    resolved_docket = await sync_to_async(self.check_archive_docket_edition)(
                         site, item, court, archive_editions[edition]
                     )
                     item = dict(item, content=content)
@@ -592,7 +593,8 @@ class Command(ScraperCommand):
                         continue
                     item = dict(item, content=content)
                 await self.ingest_a_case(
-                    item, next_date, ocr_available, site, dup_checker, court
+                    item, next_date, ocr_available, site, dup_checker, court,
+                    resolved_docket=resolved_docket,
                 )
                 added += 1
                 if (
@@ -940,25 +942,44 @@ class Command(ScraperCommand):
         return found
 
     @staticmethod
-    def check_archive_docket_edition(site, item, court, edition_urls):
+    def check_archive_docket_edition(site, item, court, edition_urls) -> Docket | None:
         pattern = site.publisher_docket_family(item["docket_numbers"])
         families = list(
             Docket.objects.filter(court=court, docket_number__iregex=pattern)
-            .values_list("pk", "blocked", "date_blocked")[:2]
+            .only("pk", "court_id", "blocked", "date_blocked", "docket_number",
+                  "docket_number_raw", "case_name")
         )
-        if len(families) > 1 or any(blocked or blocked_date for _, blocked, blocked_date in families):
+        if any(
+            docket.blocked is not False or docket.date_blocked is not None for docket in families
+        ):
             raise InvalidDocumentError("Publisher docket family needs identity or access review")
         if not families:
             return
+        selected = None
+        if len(families) > 1:
+            official = item["docket_numbers"]
+            exact = [
+                docket for docket in families
+                if docket.docket_number == docket.docket_number_raw == official
+            ]
+            if court.pk != "delsuperct" or len(exact) != 1:
+                raise InvalidDocumentError("Publisher docket family needs identity or access review")
+            caption = re.findall(r"\w+", harmonize(item.get("case_names", "")).casefold())
+            saved_caption = re.findall(r"\w+", harmonize(exact[0].case_name).casefold())
+            if not caption or caption != saved_caption:
+                raise InvalidDocumentError("Publisher docket family needs identity or access review")
+            selected = exact[0]
         siblings = Opinion.objects.filter(
-            cluster__docket_id=families[0][0],
+            cluster__docket_id__in=[docket.pk for docket in families],
             cluster__date_filed=item["case_dates"],
-        ).values_list("download_url", "cluster__blocked", "cluster__date_blocked")
+        ).values_list("download_url", "cluster__blocked", "cluster__date_blocked", "cluster__docket_id")
         if any(
-            url not in edition_urls or blocked or blocked_date
-            for url, blocked, blocked_date in siblings.iterator(chunk_size=100)
+            url not in edition_urls or blocked is not False or blocked_date is not None
+            or (selected is not None and docket_id != selected.pk)
+            for url, blocked, blocked_date, docket_id in siblings.iterator(chunk_size=100)
         ):
             raise InvalidDocumentError("Publisher docket has an unverified same-day edition")
+        return selected
 
     async def get_opinions_content(
         self, case_dict: dict, site, court, dup_checker, next_case_date
@@ -1063,6 +1084,8 @@ class Command(ScraperCommand):
         site,
         dup_checker: DupChecker,
         court: Court,
+        *,
+        resolved_docket: Docket | None = None,
     ):
         opinions_content = await self.get_opinions_content(
             item, site, court, dup_checker, next_case_date
@@ -1080,6 +1103,7 @@ class Command(ScraperCommand):
             originating_court_info,
         ) = await sync_to_async(make_objects)(
             item, child_court or court, opinions_content,
+            resolved_docket=resolved_docket,
             qualified_archive_storage=callable(getattr(site, "qualify_publisher_original", None)),
         )
 
