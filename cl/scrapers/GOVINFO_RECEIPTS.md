@@ -35,3 +35,22 @@ Root-Cause Review:
 - Fix strategy: Extend the source admission contract with exact publisher and native docket corroboration using the existing host-side verifier. Reuse existing sequence, checksum, duplicate, extraction and transactional paths.
 - Regression test: EX131 test cases cover new scope acceptance, wrong source, docket mismatch, missing corroboration, cross-source scope, and blocked or ambiguous families. Read-only preflight binds the actual six originals.
 - Blast radius: Scoped support in the existing native intake command. Activate only alongside the reviewed Library source verification and approved native source pin.
+
+### Court-encoded filenames
+
+Native-Code-First Review:
+- Need: Verify official West Virginia PDF URLs containing ordinary court-encoded filename characters.
+- Search: Inspected cl/scrapers/management/commands/cl_import_verified_govinfo.py and the existing Library archive validator. Python's installed urllib.parse.unquote validates UTF-8 without fetching a URL.
+- Native option: Reuse exact-origin admission and the standard filename decoder.
+- Gap: The original regex recognized encoded spaces only, although the same publisher uses additional encoded punctuation.
+- Decision: Extend the same filename gate and perform one strict decoding check for path delimiters and controls.
+- Duplication check: Existing native admission and docket corroboration remain the one intake path.
+
+Root-Cause Review:
+- Symptom: A verified 2025 criminal order failed the official-URL identity test because its single publisher filename encoded punctuation.
+- Root cause: The source admission contract encoded one observed spelling of URL spaces, excluding other valid same-directory filenames.
+- Evidence: The wilder-exact-proof.sha256 source report binds document 46 to the exact published PDF link, docket number and native family.
+- Scope: Same HTTPS host and PDF directory with one filename segment. Encoded control characters, delimiters, additional encoding and malformed bytes remain invalid.
+- Fix strategy: Validate the source directory and URI filename framing before decoding once and checking the decoded filename.
+- Regression test: Test escaped court filename punctuation and rejected path separators, controls, and malformed UTF-8 on EX131.
+- Blast radius: Changes only the existing West Virginia PDF URL validator. No change to GovInfo, Florida, filing evidence or native policy checks.

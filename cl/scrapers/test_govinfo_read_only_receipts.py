@@ -49,12 +49,22 @@ class WestVirginiaReceiptTest(TestCase):
             {"attachment_number": 1},
             {"published_pdf_url": self.url + "?other=1"},
             {"published_pdf_url": self.url.replace("%20", "%2F")},
+            {"published_pdf_url": self.url.replace("%20", "%5C")},
+            {"published_pdf_url": self.url.replace("%20", "%252F")},
+            {"published_pdf_url": self.url.replace("%20", "%00")},
+            {"published_pdf_url": self.url.replace("%20", "%3F")},
+            {"published_pdf_url": self.url.replace("%20", "%2G")},
+            {"published_pdf_url": self.url.replace("%20", "%FF")},
             {"published_pdf_url": self.url.replace("/sites/wvsd/", "/sites/wvnd/")},
             {"published_pdf_url": self.url.replace("www.wvsd.", "www.wvsd.evil.")},
             {"court_id": "flmd", "published_pdf_url": "https://ecf.flmd.uscourts.gov/cgi-bin/show_public_doc?2019-00710-687-3-cv"},
         ):
             with self.subTest(updates=updates), self.assertRaisesRegex(ValueError, "public court identity"):
                 self.load(**updates)
+
+    def test_official_filenames_preserve_encoded_punctuation(self):
+        url = self.url.replace("order%20for%20publication", "order%2C%20%28court%27s%20M%26O%29")
+        self.assertEqual(self.load(published_pdf_url=url).published_pdf_url, url)
 
     def test_native_disposition_requires_one_public_matching_docket(self):
         filing = self.load()

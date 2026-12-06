@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date
 from hashlib import sha1, sha256
 from pathlib import Path
+from urllib.parse import unquote
 
 from celery import current_app
 from django.core.management.base import BaseCommand, CommandError
@@ -45,9 +46,9 @@ FLMD_PDF_URL = re.compile(
     r"(?P<document>[1-9][0-9]*)(?:-(?P<attachment>[1-9][0-9]*))?"
     r"-(?P<office>[0-9]+)-(?P<kind>[a-z]+)"
 )
-WVSD_PDF_URL = re.compile(
-    r"https://www\.wvsd\.uscourts\.gov/sites/wvsd/files/opinions/"
-    r"(?:[A-Za-z0-9_.,()'~-]|%20)+(?i:\.pdf)",
+WVSD_PDF_BASE = "https://www.wvsd.uscourts.gov/sites/wvsd/files/opinions/"
+WVSD_PDF_NAME = re.compile(
+    r"(?:[A-Za-z0-9_.,()'~!-]|%[a-fA-F0-9]{2})+(?i:\.pdf)",
 )
 DIRECT_DOCKET_NUMBER = re.compile(
     r"(?P<office>[0-9]+):(?P<year>[0-9]{2})-(?P<kind>[a-z]+)-"
@@ -74,6 +75,19 @@ class Filing:
         return self.court_id, self.pacer_case_id or self.docket_id, self.document_number, self.attachment_number
 
 
+def wvsd_pdf_url(url):
+    if not url.startswith(WVSD_PDF_BASE) or len(url) > 2048:
+        return False
+    name = url.removeprefix(WVSD_PDF_BASE)
+    if not WVSD_PDF_NAME.fullmatch(name):
+        return False
+    try:
+        decoded = unquote(name, errors="strict")
+    except UnicodeDecodeError:
+        return False
+    return re.search(r"[/\\%?#\x00-\x1f\x7f]", decoded) is None
+
+
 def load_batch(batch):
     rows = json.loads(batch.read_text(encoding="utf-8"))
     if not isinstance(rows, list) or not 1 <= len(rows) <= BATCH_LIMIT:
@@ -90,7 +104,7 @@ def load_batch(batch):
         florida = FLMD_PDF_URL.fullmatch(url)
         if florida:
             source_court = "flmd"
-        west_virginia = WVSD_PDF_URL.fullmatch(url) is not None
+        west_virginia = wvsd_pdf_url(url)
         if west_virginia:
             source_court = "wvsd"
         docket = receipt["docket_id"]
