@@ -6,7 +6,7 @@ import sys
 import time
 import traceback
 import unicodedata
-from datetime import date
+from datetime import date, timedelta
 from functools import cache
 from io import BytesIO
 from pathlib import Path
@@ -22,7 +22,8 @@ from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.management.base import CommandError
 from django.db import transaction
-from django.db.models.functions import Length, Substr, Trim
+from django.db.models import Value
+from django.db.models.functions import Length, Replace, Substr, Trim
 from django.utils.encoding import force_bytes
 from juriscraper.lib.exceptions import BadContentError, InvalidDocumentError
 from juriscraper.lib.importer import build_module_list
@@ -714,6 +715,9 @@ class Command(ScraperCommand):
             site, "published_original_checkpoint_urls", None
         )
         qualified_archive = callable(getattr(site, "qualify_publisher_original", None))
+        linked_archive = callable(getattr(site, "identify_publisher_document", None))
+        if linked_archive and not resume_originals:
+            raise CommandError("A document-identified publisher must enable original checkpoints")
         archive_editions = {}
         delaware_editions = {}
         if qualified_archive:
@@ -730,6 +734,8 @@ class Command(ScraperCommand):
                         delaware_editions.setdefault(case_day, set()).update(aliases)
         if resume_originals:
             checkpoint_options = {"puerto_rico_ledger": puerto_rico_ledger}
+            if linked_archive:
+                checkpoint_options.update(linked_archive=True, held_urls=checkpoint_holds)
             if qualified_archive:
                 checkpoint_options["held_urls"] = checkpoint_holds
                 checkpoint_options["missing_originals"] = checkpoint_missing
@@ -746,6 +752,8 @@ class Command(ScraperCommand):
         requeued = 0
         restored = 0
         skipped_invalid_documents = 0
+        deferred_documents = 0
+        linked_to_inspect = self.linked_archive_work(site, checkpoint, checkpoint_holds) if linked_archive else set()
         for i, item in enumerate(site):
             url = item.get("download_urls")
             if url in checkpoint_holds:
@@ -770,6 +778,9 @@ class Command(ScraperCommand):
                     requeued += 1
                 held += 1
                 continue
+            if linked_archive and url not in linked_to_inspect:
+                deferred_documents += 1
+                continue
             try:
                 next_date = site[i + 1]["case_dates"]
             except IndexError:
@@ -777,7 +788,10 @@ class Command(ScraperCommand):
 
             resolved_docket = None
             try:
-                if qualified_archive:
+                if linked_archive:
+                    item, resolved_docket = await self.link_publisher_document(site, item, court, ocr_available)
+                    next_date = None  # The register date need not be the issuing date.
+                elif qualified_archive:
                     content = await site.download_content(
                         url, media_root=settings.MEDIA_ROOT
                     )
@@ -831,7 +845,7 @@ class Command(ScraperCommand):
             except ConsecutiveDuplicatesError:
                 break
             except SingleDuplicateError:
-                if qualified_archive:
+                if qualified_archive or linked_archive:
                     skipped_invalid_documents += 1
             except (BadContentError, InvalidDocumentError):
                 logger.warning(
@@ -863,10 +877,10 @@ class Command(ScraperCommand):
                 len(site) if checkpoint_urls is None else len(checkpoint_urls)
             )
             accounted = held + added_originals
-            if qualified_archive:
-                accounted += skipped_invalid_documents
+            if qualified_archive or linked_archive:
+                accounted += skipped_invalid_documents + deferred_documents
             if accounted != expected_originals and (
-                qualified_archive or not skipped_invalid_documents
+                qualified_archive or linked_archive or not skipped_invalid_documents
             ):
                 raise CommandError("Publisher original checkpoint did not reconcile")
             if requeued:
@@ -874,6 +888,8 @@ class Command(ScraperCommand):
                     f"Requeued {requeued} publisher originals pending text extraction"
                 )
 
+        if deferred_documents:
+            raise CommandError(f"{site.court_id}: {deferred_documents} publisher originals await bounded review")
         if update_site_hash:
             await sync_to_async(dup_checker.update_site_hash)(site.hash)
         if skipped_invalid_documents:
@@ -881,6 +897,55 @@ class Command(ScraperCommand):
                 f"{site.court_id}: skipped {skipped_invalid_documents} "
                 "opinion(s) with invalid document content"
             )
+
+    @staticmethod
+    def linked_archive_work(site, checkpoint, held_urls):
+        # Process recent additions first. A rotating historical budget ensures
+        # that early metadata holds cannot starve later unresolved publications.
+        today = date.today()
+        missing = sorted(
+            ((item["case_dates"], item["download_urls"]) for item in site
+             if item["download_urls"] not in checkpoint and item["download_urls"] not in held_urls),
+            reverse=True,
+        )
+        recent = [url for day, url in missing if day >= today - timedelta(days=60)]
+        historical = [url for day, url in missing if day < today - timedelta(days=60)]
+        def rotate_selection(urls, amount):
+            if not urls or amount <= 0:
+                return []
+            offset = today.toordinal() * amount % len(urls)
+            return (urls[offset:] + urls[:offset])[:amount]
+
+        newest = rotate_selection(recent, 12)
+        return set(newest + rotate_selection(historical, 16 - len(newest)))
+
+    async def link_publisher_document(self, site, item, court, ocr_available):
+        content = await site.download_content(item["download_urls"], media_root=settings.MEDIA_ROOT)
+        with BytesIO(content) as original:
+            response = await microservice("document-extract", file=original, file_type="pdf")
+        response.raise_for_status()
+        text = response.json().get("content")
+        if ocr_available and isinstance(text, str) and not text.strip():
+            with BytesIO(content) as original:
+                response = await microservice(
+                    "document-extract-ocr", file=original, file_type="pdf",
+                    params={"ocr_available": True},
+                )
+            response.raise_for_status()
+            extraction = response.json()
+            if extraction.get("extracted_by_ocr") is not True:
+                raise InvalidDocumentError("Publisher scan did not return verified OCR")
+            text = extraction.get("content")
+        if not isinstance(text, str) or not text.strip():
+            raise InvalidDocumentError("Publisher original has no extracted text")
+        docket, filed = site.identify_publisher_document(item, text)
+        item = dict(item, docket_numbers=docket, case_dates=filed, content=content)
+        if await Opinion.objects.filter(sha1=sha1(content)).aexists():
+            raise InvalidDocumentError("Publisher original digest already has a stored identity")
+        resolved_docket = await sync_to_async(self.check_archive_docket_edition)(
+            site, item, court, {item["download_urls"]}, linked_archive=True,
+        )
+        return item, resolved_docket
 
     @staticmethod
     async def puerto_rico_original(site, item):
@@ -955,7 +1020,8 @@ class Command(ScraperCommand):
 
     @staticmethod
     def published_original_checkpoint(
-        site, court, *, puerto_rico_ledger=False, held_urls=None, missing_originals=None
+        site, court, *, puerto_rico_ledger=False, held_urls=None,
+        missing_originals=None, linked_archive=False,
     ):
         """Bind stored originals to all three publisher decision identifiers."""
         urls = getattr(site, "published_original_checkpoint_urls", None)
@@ -984,9 +1050,13 @@ class Command(ScraperCommand):
                 for alias in aliases(url):
                     if lookup_urls.setdefault(alias, url) != url:
                         raise CommandError("Publisher original aliases overlap")
+        extracted = "plain_text"
+        if linked_archive:
+            for whitespace in ("\n", "\r", "\t", "\f"):
+                extracted = Replace(extracted, Value(whitespace), Value(""))
         matches = (
             Opinion.objects.filter(download_url__in=lookup_urls)
-            .annotate(extraction_chars=Length(Trim("plain_text")))
+            .annotate(extraction_chars=Length(Trim(extracted)))
             .values_list(
                 "download_url",
                 "cluster__docket__court_id",
@@ -1001,9 +1071,10 @@ class Command(ScraperCommand):
                 "cluster__docket__blocked",
                 "cluster__docket__date_blocked",
                 "main_version_id",
+                *(("cluster__precedential_status", "cluster__source") if linked_archive else ()),
             )
         )
-        if held_urls is not None:
+        if held_urls is not None and not linked_archive:
             captions = {}
             if court.pk == "delsuperct":
                 captions = {
@@ -1021,9 +1092,26 @@ class Command(ScraperCommand):
             (
                 stored_url, court_id, docket, filed, pk, digest, path, chars,
                 cluster_blocked, cluster_date, docket_blocked, docket_date,
-                main_version,
+                main_version, *linked_identity,
             ) = row
             url = lookup_urls[stored_url]
+            if linked_archive:
+                _, listed_date = expected[url]
+                if (
+                    url in held_urls or url in checkpoint or court_id != court.pk
+                    or not docket or not filed or not 0 <= (listed_date - filed).days <= 3
+                    or len(digest) != 40 or not path
+                    or tuple(linked_identity) != ("Unpublished", ClusterSources.COURT_WEBSITE)
+                    or cluster_blocked is not (cluster_date is not None)
+                    or docket_blocked is not False or docket_date is not None
+                    or main_version is not None
+                    or not Command.stored_archive_digest_matches(path, digest, limit=25_000_000)
+                ):
+                    checkpoint.pop(url, None)
+                    held_urls.add(url)
+                    continue
+                checkpoint[url] = pk, digest, chars
+                continue
             if (
                 court_id != court.pk
                 or expected[url] != (docket, filed)
@@ -1154,13 +1242,13 @@ class Command(ScraperCommand):
         return min(originals, key=lambda row: (not row.text_chars, row.pk))
 
     @staticmethod
-    def stored_archive_digest_matches(path, digest):
+    def stored_archive_digest_matches(path, digest, *, limit=16 * 1024 * 1024):
         try:
             with default_storage.open(path, "rb") as original:
-                body = original.read(16 * 1024 * 1024 + 1)
+                body = original.read(limit + 1)
         except FileNotFoundError:
             return False
-        return len(body) <= 16 * 1024 * 1024 and sha1(body) == digest
+        return len(body) <= limit and sha1(body) == digest
 
     @staticmethod
     def archive_digest_already_held(item, court, digest):
@@ -1193,7 +1281,7 @@ class Command(ScraperCommand):
         return found
 
     @staticmethod
-    def check_archive_docket_edition(site, item, court, edition_urls) -> Docket | None:
+    def check_archive_docket_edition(site, item, court, edition_urls, *, linked_archive=False) -> Docket | None:
         pattern = site.publisher_docket_family(item["docket_numbers"])
         families = list(
             Docket.objects.filter(court=court, docket_number__iregex=pattern)
@@ -1208,6 +1296,12 @@ class Command(ScraperCommand):
             return
         selected = None
         official = item["docket_numbers"]
+        if linked_archive:
+            if len(families) != 1 or official != families[0].docket_number:
+                raise InvalidDocumentError("Publisher docket family needs identity review")
+            if OpinionCluster.objects.filter(docket=families[0], date_filed=item["case_dates"]).exists():
+                raise InvalidDocumentError("Publisher docket has an unverified same-day edition")
+            return families[0]
         if len(families) > 1:
             exact = [
                 docket for docket in families
