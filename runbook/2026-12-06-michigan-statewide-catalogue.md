@@ -35,3 +35,22 @@ Root-Cause Review:
 - Fix strategy: Enforce the source identity contract by resolving the original catalogue row before any stored-file credit. Search both native docket fields for possible duplicate families and retain the engine's literal docket identity requirement.
 - Regression test: The regression tests in `cl/scrapers/test_michigan_catalogue_dispatch.py` check stored-date and docket conflicts and raw-field discovery. The existing linked and qualified archive suites cover unchanged checkpoint behavior.
 - Blast radius: Source-specific opt-in. Cases with ambiguous stored docket families or inconsistent metadata remain visible holds and no other source uses the stricter rule.
+
+## Reviewed same-day orders
+
+Native-Code-First Review:
+- Need: Admit independent Michigan orders sharing a docket and decision day without admitting revisions or duplicate copies as independent decisions.
+- Search: Read `cl/scrapers/management/commands/cl_scrape_opinions.py` at ca9_edition_receipts, stored_archive_digest_matches and check_archive_docket_edition. Checked the installed Django ORM relation and the source package's catalogue and docket identity predicates.
+- Native option: Use the existing operator-owned edition receipt and native public-original file verification patterns, and retain the normal native writer.
+- Gap: A linked archive currently holds all same-day docket collisions. Michigan often lists separate orders as Opinion and Order with the same date, caption, and docket. Generic metadata alone cannot distinguish them.
+- Decision: Extend the linked Michigan archive path with a public, operator-reviewed same-day receipt bound to each original's exact bytes and operative subject.
+- Duplication check: Reuse the engine's edition receipt file reader and digest check. The existing DB, native archive, checkpoint, and writer remain authoritative.
+
+Root-Cause Review:
+- Symptom: The linked archive holds a genuine second same-docket order and would leave the published stream incomplete.
+- Root cause: The source catalogue identifies its PDF URLs but does not encode the identity of the court's operative ruling. A matching docket and date may represent distinct motions, alternate PDF copies, or a new edition.
+- Evidence: The Nov. 6 Wayne County docket 24-014379-CB has two official PDFs with different SHA-256 values and different operative rulings despite equal catalogue metadata. Both archive/search/reader receipts affirm the two independently imported decisions.
+- Scope: The affected class is explicitly reviewed Michigan same-day orders with independent public originals. The affected path excludes unreviewed copies, changed bytes, foreign or private dockets, known superseded originals, and non-Michigan sources.
+- Fix strategy: Bind the source identity contract to the reviewed original roster and both byte hashes for each independent ruling. Require all stored same-day siblings to match the receipt and public identity through the existing native archive guard.
+- Regression test: `cl/scrapers/test_michigan_same_day_orders.py` contains engine regression tests for true siblings, absent receipts, changed bytes, and unlisted, private, or duplicate siblings. An EX131 public replay checks both sealed Wayne originals.
+- Blast radius: Requires explicit Michigan receipt configuration. The same-day hold remains for unreviewed records and the native writer retains its existing privacy conditions.

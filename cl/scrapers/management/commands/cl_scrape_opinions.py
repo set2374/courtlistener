@@ -154,6 +154,21 @@ def ca9_decision_text(text):
     return " ".join(unicodedata.normalize("NFKC", text).split())
 
 
+def read_edition_receipt(path):
+    with open(
+        path, encoding="utf-8",
+        opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
+    ) as source:
+        details = os.fstat(source.fileno())
+        if (
+            not S_ISREG(details.st_mode)
+            or details.st_uid != 0 or details.st_mode & 0o022
+            or details.st_size > 1024 * 1024
+        ):
+            raise ValueError("Edition receipt must be a bounded operator-owned file")
+        return json.load(source)
+
+
 @cache
 def ca9_edition_receipts():
     """Load optional, operator-verified comparisons for the current sweep."""
@@ -161,18 +176,7 @@ def ca9_edition_receipts():
     if not path:
         return {}
     try:
-        with open(
-            path, encoding="utf-8",
-            opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
-        ) as source:
-            details = os.fstat(source.fileno())
-            if (
-                not S_ISREG(details.st_mode)
-                or details.st_uid != 0 or details.st_mode & 0o022
-                or details.st_size > 1024 * 1024
-            ):
-                raise ValueError("Edition receipt must be a bounded operator-owned file")
-            packet = json.load(source)
+        packet = read_edition_receipt(path)
         if packet.get("schema_version") != 1 or not isinstance(packet.get("editions"), dict):
             raise ValueError("Unrecognized edition receipt format")
         for url, receipt in packet["editions"].items():
@@ -190,6 +194,50 @@ def ca9_edition_receipts():
         return packet["editions"]
     except (AttributeError, OSError, TypeError, ValueError) as exc:
         raise InvalidDocumentError("Could not verify Ninth Circuit edition receipts") from exc
+
+
+@cache
+def michigan_edition_receipts():
+    """Bind operator-reviewed distinct orders to their court, docket, day and bytes."""
+    path = os.environ.get("LITIGUS_NATIVE_MICHIGAN_EDITION_RECEIPTS")
+    if not path:
+        return {}
+    by_url = {}
+    try:
+        packet = read_edition_receipt(path)
+        if packet.get("schema_version") != 1 or not isinstance(packet.get("groups"), list):
+            raise ValueError("Unrecognized Michigan edition receipt format")
+        for group in packet["groups"]:
+            court, docket = group["court_id"], group["docket"]
+            filed = date.fromisoformat(group["date_filed"])
+            originals = group["originals"]
+            if (
+                not re.fullmatch(r"micirct(?:[1-9]|[1-5][0-9])", court)
+                or not isinstance(docket, str) or not docket.strip()
+                or not isinstance(originals, list) or not 2 <= len(originals) <= 8
+            ):
+                raise ValueError("Invalid Michigan edition group")
+            identities = {}
+            subjects, hashes, digests = set(), set(), set()
+            for original in originals:
+                url, digest, checksum = (original[key] for key in ("url", "sha1", "sha256"))
+                subject = " ".join(original["subject"].casefold().split())
+                if (
+                    not url.startswith("https://www.courts.michigan.gov/")
+                    or not re.fullmatch(r"[0-9a-f]{40}", digest)
+                    or not re.fullmatch(r"[0-9a-f]{64}", checksum)
+                    or not subject or subject in subjects or checksum in hashes or digest in digests
+                    or url in identities or url in by_url
+                ):
+                    raise ValueError("Conflicting Michigan edition identities")
+                subjects.add(subject)
+                hashes.add(checksum)
+                digests.add(digest)
+                identities[url] = (digest, checksum)
+            by_url.update({url: (court, docket, filed, identities) for url in identities})
+        return by_url
+    except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+        raise InvalidDocumentError("Could not verify Michigan edition receipts") from exc
 
 
 async def ca9_matches_edition_receipt(item, content, companion_urls):
@@ -1257,13 +1305,16 @@ class Command(ScraperCommand):
         return min(originals, key=lambda row: (not row.text_chars, row.pk))
 
     @staticmethod
-    def stored_archive_digest_matches(path, digest, *, limit=16 * 1024 * 1024):
+    def stored_archive_digest_matches(path, digest, *, limit=16 * 1024 * 1024, sha256_digest=None):
         try:
             with default_storage.open(path, "rb") as original:
                 body = original.read(limit + 1)
         except FileNotFoundError:
             return False
-        return len(body) <= limit and sha1(body) == digest
+        return (
+            len(body) <= limit and sha1(body) == digest
+            and (sha256_digest is None or sha256(body) == sha256_digest)
+        )
 
     @staticmethod
     def archive_digest_already_held(item, court, digest):
@@ -1296,6 +1347,46 @@ class Command(ScraperCommand):
         return found
 
     @staticmethod
+    def match_michigan_same_day(site, item, court, siblings):
+        if (
+            type(site).__module__ != MICHIGAN_CATALOGUE
+            or site.court_id.rsplit(".", 1)[-1] != f"{court.pk}_business_catalogue"
+        ):
+            return False
+        url = item.get("download_urls")
+        receipt = michigan_edition_receipts().get(url)
+        if not receipt:
+            return False
+        expected_court, docket, filed, originals = receipt
+        content = item.get("content")
+        if (
+            (expected_court, docket, filed) != (court.pk, item["docket_numbers"], item["case_dates"])
+            or not isinstance(content, bytes) or not content.startswith(b"%PDF-")
+            or (sha1(content), sha256(content)) != originals[url]
+            or any(not site.publisher_checkpoint_matches(locator, docket, filed) for locator in originals)
+        ):
+            return False
+        witnesses = siblings.order_by("pk").values_list(
+            "pk", "blocked", "date_blocked", "source", "precedential_status",
+            "sub_opinions__download_url", "sub_opinions__sha1",
+            "sub_opinions__local_path", "sub_opinions__main_version_id",
+        )[:len(originals)]
+        used_urls, used_clusters = set(), set()
+        for pk, blocked, blocked_day, source, status, locator, digest, path, main_version in witnesses:
+            witness = originals.get(locator)
+            if (
+                not witness or locator == url or locator in used_urls or pk in used_clusters
+                or blocked is not (blocked_day is not None) or status != "Unpublished"
+                or source != ClusterSources.COURT_WEBSITE or main_version is not None
+                or not path or witness[0] != digest
+                or not Command.stored_archive_digest_matches(path, digest, limit=25_000_000, sha256_digest=witness[1])
+            ):
+                return False
+            used_urls.add(locator)
+            used_clusters.add(pk)
+        return bool(used_clusters)
+
+    @staticmethod
     def check_archive_docket_edition(site, item, court, edition_urls, *, linked_archive=False) -> Docket | None:
         pattern = site.publisher_docket_family(item["docket_numbers"])
         fields = Q(docket_number__iregex=pattern)
@@ -1317,7 +1408,8 @@ class Command(ScraperCommand):
         if linked_archive:
             if len(families) != 1 or official != families[0].docket_number:
                 raise InvalidDocumentError("Publisher docket family needs identity review")
-            if OpinionCluster.objects.filter(docket=families[0], date_filed=item["case_dates"]).exists():
+            siblings = OpinionCluster.objects.filter(docket=families[0], date_filed=item["case_dates"])
+            if siblings.exists() and not Command.match_michigan_same_day(site, item, court, siblings):
                 raise InvalidDocumentError("Publisher docket has an unverified same-day edition")
             return families[0]
         if len(families) > 1:
