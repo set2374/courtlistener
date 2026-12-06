@@ -993,7 +993,22 @@ class Command(ScraperCommand):
                         file_type="pdf",
                         data={"first_page": 1, "last_page": 1, "dpi": 300, "total_timeout": 12},
                     )
-                page.raise_for_status()
+                try:
+                    page.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    try:
+                        details = page.json()
+                    except ValueError:
+                        raise exc from None
+                    if isinstance(details, dict) and details.get("error_code") in {
+                        "INVALID_PDF",
+                        "CONVERSION_FAILED",
+                        "CONVERSION_TIMEOUT",
+                        "PAGE_COUNT_MISMATCH",
+                        "PAGE_GEOMETRY_MISMATCH",
+                    }:
+                        raise InvalidDocumentError("Could not render the publisher first page") from exc
+                    raise
                 if not page.content.startswith(b"%PDF-") or len(page.content) > 4_000_000:
                     raise InvalidDocumentError("Publisher first page did not return a bounded PDF")
                 with BytesIO(page.content) as raster:

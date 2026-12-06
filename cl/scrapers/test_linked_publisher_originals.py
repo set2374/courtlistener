@@ -3,6 +3,7 @@ from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 from django.test import SimpleTestCase
 from juriscraper.lib.exceptions import InvalidDocumentError
 
@@ -164,3 +165,16 @@ class LinkedPublisherOriginalsTests(SimpleTestCase):
             with self.subTest(result=result), patch.object(scraper, "microservice", AsyncMock(side_effect=[page, ocr])):
                 with self.assertRaisesRegex(InvalidDocumentError, "verified OCR"):
                     await scraper.Command.publisher_first_page_ocr(ORIGINAL)
+
+    async def test_document_render_failure_holds_one_original_but_service_failure_surfaces(self):
+        request = httpx.Request("POST", "http://doctor.invalid/convert/pdf/bitonal/")
+        for status, code, expected in (
+            (400, "INVALID_PDF", InvalidDocumentError),
+            (500, "CONVERSION_TIMEOUT", InvalidDocumentError),
+            (500, "INTERNAL_ERROR", httpx.HTTPStatusError),
+        ):
+            response = httpx.Response(status, json={"error_code": code}, request=request)
+            with self.subTest(code=code), patch.object(scraper, "microservice", AsyncMock(return_value=response)) as doctor:
+                with self.assertRaises(expected):
+                    await scraper.Command.publisher_first_page_ocr(ORIGINAL)
+            self.assertEqual(doctor.await_count, 1)

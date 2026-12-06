@@ -35,3 +35,5 @@ Root-Cause Review:
 - Fix strategy: Reuse Doctor on one page under a fixed runtime limit and let the same source verifier reconcile the stamp alongside the original native text.
 - Regression test: The unit test suite in `cl/scrapers/test_linked_publisher_originals.py` exercises the source opt-in, page-one request, unchanged saved original, wrong docket and multi-page OCR response. A separate EX131 Doctor endpoint replay verifies the public fixtures and nearby-date control.
 - Blast radius: Opt-in linked-publisher qualification only. The source-engine deployment and its Doctor endpoints retain their independent release boundaries.
+
+The installed Doctor distinguishes errors tied to an individual PDF from a service failure. Its `doctor/lib/bitonal.py` places the error code in the JSON response. Document conversion failures remain individual publisher holds, while an internal service failure still fails the source run. The linked-publisher tests exercise both classes.
