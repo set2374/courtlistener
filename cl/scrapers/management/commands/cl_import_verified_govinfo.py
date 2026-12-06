@@ -39,6 +39,17 @@ PDF_URL = re.compile(
     r"(?P<package>USCOURTS-(?P<court>[A-Za-z0-9]+)-[A-Za-z0-9_.-]+)/"
     r"pdf/(?P=package)-[0-9]+\.pdf"
 )
+FLMD_PDF_URL = re.compile(
+    r"https://ecf\.flmd\.uscourts\.gov/cgi-bin/show_public_doc\?"
+    r"(?P<year>[0-9]{4})-(?P<serial>[0-9]{5})-"
+    r"(?P<document>[1-9][0-9]*)(?:-(?P<attachment>[1-9][0-9]*))?"
+    r"-(?P<office>[0-9]+)-(?P<kind>[a-z]+)"
+)
+FLMD_DOCKET_NUMBER = re.compile(
+    r"(?P<office>[0-9]+):(?P<year>[0-9]{2})-(?P<kind>[a-z]+)-"
+    r"(?P<serial>[0-9]{1,5})(?:-[A-Za-z0-9_-]+)?",
+    flags=re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -71,6 +82,9 @@ def load_batch(batch):
         source_court = COURT_ALIASES.get(match["court"], match["court"]) if match else None
         if JPML_PDF_URL.fullmatch(url):
             source_court = "jpml"
+        florida = FLMD_PDF_URL.fullmatch(url)
+        if florida:
+            source_court = "flmd"
         docket = receipt["docket_id"]
         document = receipt["document_number"]
         attachment = receipt.get("attachment_number", 0)
@@ -85,8 +99,12 @@ def load_batch(batch):
         if (
             type(docket) is not int or docket < 1
             or type(document) is not int or document < 1
+            or florida and (
+                document != int(florida["document"])
+                or attachment != int(florida["attachment"] or 0)
+            )
             or "attachment_number" in receipt and (
-                not tenth_circuit_docket or type(attachment) is not int or attachment < 1
+                not (tenth_circuit_docket or florida) or type(attachment) is not int or attachment < 1
             )
             or not (docket_binding or isinstance(pacer_case_id, str) and re.fullmatch(r"[0-9]+", pacer_case_id))
             or source_court is None or source_court != receipt["court_id"]
@@ -138,6 +156,20 @@ def check_identity_sequence():
             raise ValueError("The native opinion and cluster identity ranges are not configured")
 
 
+def matches_flmd_docket(docket, source, filed):
+    """Check the court URL against both native forms and the case filing date."""
+    expected = (source["office"], source["year"][-2:], source["kind"], int(source["serial"]))
+    for value in (docket.docket_number, docket.docket_number_raw):
+        number = FLMD_DOCKET_NUMBER.fullmatch((value or "").strip())
+        if not number or (
+            number["office"], number["year"], number["kind"].lower(), int(number["serial"])
+        ) != expected:
+            return False
+    if docket.date_filed is not None:
+        return docket.date_filed.year == int(source["year"]) and docket.date_filed <= filed
+    return True
+
+
 def disposition(filing, *, lock=False, known_opinions=()):
     pacer_case_id = filing.pacer_case_id
     anchored = None
@@ -169,6 +201,12 @@ def disposition(filing, *, lock=False, known_opinions=()):
             return None, None, "docket_identity_unavailable"
     if any(member.blocked for member in family.values()):
         return None, None, "docket_policy_hold"
+    florida = FLMD_PDF_URL.fullmatch(filing.published_pdf_url)
+    if florida:
+        if docket.blocked is not False or docket.date_blocked is not None:
+            return None, None, "docket_policy_hold"
+        if len(family) != 1 or not matches_flmd_docket(docket, florida, filing.date_filed):
+            return None, None, "docket_identity_unavailable"
 
     exact_path = other_document_path = None
     if pacer_case_id:
@@ -190,6 +228,10 @@ def disposition(filing, *, lock=False, known_opinions=()):
             opinion.cluster.docket_id in family and not opinion.cluster.blocked
             and opinion.main_version_id is None
             and opinion.cluster.date_filed == filing.date_filed
+            and (
+                not florida or opinion.cluster.blocked is False
+                and opinion.cluster.date_blocked is None
+            )
         )
         url_matches = opinion.download_url == filing.published_pdf_url
         same_bytes = opinion.sha1 == filing.sha1
