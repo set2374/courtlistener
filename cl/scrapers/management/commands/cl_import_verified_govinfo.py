@@ -46,6 +46,16 @@ FLMD_PDF_URL = re.compile(
     r"(?P<document>[1-9][0-9]*)(?:-(?P<attachment>[1-9][0-9]*))?"
     r"-(?P<office>[0-9]+)-(?P<kind>[a-z]+)"
 )
+NEVADA_FILED_PDF_URL = re.compile(
+    r"https://storage\.courtlistener\.com/recap/"
+    r"gov\.uscourts\.nvd\.(?P<pacer_case>[1-9][0-9]*)/"
+    r"gov\.uscourts\.nvd\.(?P=pacer_case)\.(?P<document>[1-9][0-9]*)\.0\.pdf"
+)
+TRANSFER_PROOF_FIELDS = {
+    "published_transfer_source_url",
+    "published_transfer_pdf_sha256",
+    "published_case_name",
+}
 WVSD_PDF_BASE = "https://www.wvsd.uscourts.gov/sites/wvsd/files/opinions/"
 WVSD_PDF_NAME = re.compile(
     r"(?:[A-Za-z0-9_.,()'~!-]|%[a-fA-F0-9]{2})+(?i:\.pdf)",
@@ -70,6 +80,9 @@ class Filing:
     attachment_number: int = 0
     published_docket_number: str | None = None
     published_defendant_number: int | None = None
+    published_transfer_source_url: str | None = None
+    published_transfer_pdf_sha256: str | None = None
+    published_case_name: str | None = None
 
     @property
     def identity(self):
@@ -89,6 +102,30 @@ def wvsd_pdf_url(url):
     return re.search(r"[/\\%?#\x00-\x1f\x7f]", decoded) is None
 
 
+def valid_transfer_proof(receipt, filed):
+    if filed is None:
+        return not TRANSFER_PROOF_FIELDS.intersection(receipt)
+    source = FLMD_PDF_URL.fullmatch(receipt.get("published_transfer_source_url") or "")
+    name = receipt.get("published_case_name")
+    return (
+        source is not None
+        and source["kind"] == "cv"
+        and source["attachment"] is None
+        and "-cv-" in (receipt.get("published_docket_number") or "")
+        and "published_defendant_number" not in receipt
+        and DIGEST_256.fullmatch(receipt.get("published_transfer_pdf_sha256") or "")
+        and filed["pacer_case"] == receipt["pacer_case_id"]
+        and int(filed["document"]) == receipt["document_number"]
+        and isinstance(name, str)
+        and 0 < len(name) <= 255
+        and name.isprintable()
+        and name == " ".join(name.split())
+        and "<" not in name
+        and ">" not in name
+        and re.fullmatch(r".+ v\. .+", name, re.IGNORECASE)
+    )
+
+
 def load_batch(batch):
     rows = json.loads(batch.read_text(encoding="utf-8"))
     if not isinstance(rows, list) or not 1 <= len(rows) <= BATCH_LIMIT:
@@ -105,6 +142,9 @@ def load_batch(batch):
         florida = FLMD_PDF_URL.fullmatch(url)
         if florida:
             source_court = "flmd"
+        transfer = NEVADA_FILED_PDF_URL.fullmatch(url)
+        if transfer:
+            source_court = "nvd"
         west_virginia = wvsd_pdf_url(url)
         if west_virginia:
             source_court = "wvsd"
@@ -131,7 +171,8 @@ def load_batch(batch):
             )
             or not (docket_binding or isinstance(pacer_case_id, str) and re.fullmatch(r"[0-9]+", pacer_case_id))
             or source_court is None or source_court != receipt["court_id"]
-            or not valid_published_docket(receipt, west_virginia)
+            or not valid_published_docket(receipt, west_virginia or transfer)
+            or not valid_transfer_proof(receipt, transfer)
             or not DIGEST_1.fullmatch(receipt["sha1"])
             or not DIGEST_256.fullmatch(digest)
             or existing is not None and (type(existing) is not int or existing < NATIVE_ID_FLOOR)
@@ -256,7 +297,9 @@ def disposition(filing, *, lock=False, known_opinions=()):
     else:
         return None, None, "docket_identity_unavailable"
     docket = family.get(filing.docket_id)
-    if docket is None or not docket.docket_number_raw or not docket.case_name:
+    if docket is None or not docket.docket_number_raw or not (
+        (docket.case_name or "").strip() or filing.published_case_name
+    ):
         return None, None, "docket_identity_unavailable"
     if panel := JPML_PDF_URL.fullmatch(filing.published_pdf_url):
         if f"MDL No. {panel['mdl']}" not in (docket.docket_number, docket.docket_number_raw):
@@ -264,14 +307,20 @@ def disposition(filing, *, lock=False, known_opinions=()):
     if any(member.blocked for member in family.values()):
         return None, None, "docket_policy_hold"
     florida = FLMD_PDF_URL.fullmatch(filing.published_pdf_url)
-    west_virginia = filing.published_docket_number
-    direct_court = florida or west_virginia
+    transfer = NEVADA_FILED_PDF_URL.fullmatch(filing.published_pdf_url)
+    west_virginia = filing.published_docket_number if wvsd_pdf_url(filing.published_pdf_url) else None
+    direct_court = florida or west_virginia or transfer
     if direct_court:
         if docket.blocked is not False or docket.date_blocked is not None:
             return None, None, "docket_policy_hold"
         if len(family) != 1:
             return None, None, "docket_identity_unavailable"
     if florida and not matches_flmd_docket(docket, florida, filing.date_filed):
+        return None, None, "docket_identity_unavailable"
+    if transfer and (
+        not matches_native_docket(docket, docket_identity(filing.published_docket_number))
+        or docket.date_filed is not None and docket.date_filed > filing.date_filed
+    ):
         return None, None, "docket_identity_unavailable"
     holding_docket_ids = set(family)
     if west_virginia:
@@ -292,7 +341,10 @@ def disposition(filing, *, lock=False, known_opinions=()):
         exact_path, other_document_path = native_document_paths(
             filing.court_id, pacer_case_id, filing.document_number, filing.attachment_number,
         )
+    public_url = filing.published_transfer_source_url or filing.published_pdf_url
     direct = Q(download_url=filing.published_pdf_url) | Q(sha1=filing.sha1)
+    if transfer:
+        direct |= Q(download_url=filing.published_transfer_source_url)
     opinions = Opinion.objects.select_related("cluster")
     if lock:
         opinions = opinions.select_for_update(of=("self",)).order_by("pk")
@@ -312,7 +364,7 @@ def disposition(filing, *, lock=False, known_opinions=()):
                 and opinion.cluster.date_blocked is None
             )
         )
-        url_matches = opinion.download_url == filing.published_pdf_url
+        url_matches = opinion.download_url == public_url
         same_bytes = opinion.sha1 == filing.sha1
         path = opinion.local_path.name or ""
         path_matches = exact_path and exact_path.fullmatch(path)
@@ -327,7 +379,9 @@ def disposition(filing, *, lock=False, known_opinions=()):
             and opinion.cluster.source == ClusterSources.DIRECT_COURT_INPUT
         ):
             official.append(opinion)
-        elif url_matches or same_bytes or path_matches:
+        elif url_matches or same_bytes or path_matches or (
+            transfer and opinion.download_url == filing.published_pdf_url
+        ):
             return None, None, "existing_source_conflict"
         elif (
             opinion.cluster.date_filed == filing.date_filed
@@ -348,9 +402,11 @@ def disposition(filing, *, lock=False, known_opinions=()):
 
 
 def save_filing(filing, docket, pdf):
+    has_native_caption = bool((docket.case_name or "").strip())
+    public_url = filing.published_transfer_source_url or filing.published_pdf_url
     item = {
-        "case_names": docket.case_name,
-        "case_name_shorts": docket.case_name_short,
+        "case_names": docket.case_name if has_native_caption else filing.published_case_name,
+        "case_name_shorts": docket.case_name_short if has_native_caption else "",
         "docket_numbers": docket.docket_number,
         "case_dates": filing.date_filed,
         "date_filed_is_approximate": False,
@@ -361,7 +417,7 @@ def save_filing(filing, docket, pdf):
     docket, opinions, cluster, citations, info = make_objects(
         item,
         docket.court,
-        [({"download_urls": filing.published_pdf_url, "types": Opinion.TRIAL_COURT}, pdf, filing.sha1)],
+        [({"download_urls": public_url, "types": Opinion.TRIAL_COURT}, pdf, filing.sha1)],
         resolved_docket=docket,
     )
     opinion = opinions[0]

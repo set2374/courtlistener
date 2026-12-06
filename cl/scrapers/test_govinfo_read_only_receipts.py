@@ -144,6 +144,98 @@ class WestVirginiaReceiptTest(TestCase):
                 self.assertEqual(intake.disposition(filing)[2], expected)
 
 
+class NevadaTransferReceiptTest(TestCase):
+    pdf = b"%PDF-synthetic public decision"
+    url = "https://storage.courtlistener.com/recap/gov.uscourts.nvd.1234/gov.uscourts.nvd.1234.11.0.pdf"
+    source_url = "https://ecf.flmd.uscourts.gov/cgi-bin/show_public_doc?2026-00555-6-6-cv"
+    caption = "Example Plaintiff v. Example Defendant"
+    docket_number = "3:26-cv-00450"
+
+    def load(self, **updates):
+        receipt = {
+            "docket_id": 99, "court_id": "nvd", "pacer_case_id": "1234", "document_number": 11,
+            "date_filed": "2026-11-18", "published_pdf_url": self.url,
+            "published_transfer_source_url": self.source_url, "published_transfer_pdf_sha256": "b" * 64,
+            "published_case_name": self.caption, "published_docket_number": self.docket_number,
+            "sha1": sha1(self.pdf).hexdigest(), **updates,
+        }
+        with TemporaryDirectory() as directory:
+            batch = Path(directory) / "batch.json"
+            (batch.parent / "govinfo-99-11.pdf").write_bytes(self.pdf)
+            batch.write_text(json.dumps([{"receipt": receipt, "sha256": sha256(self.pdf).hexdigest()}]))
+            ((filing, _),) = intake.load_batch(batch)
+        return filing
+
+    def test_binds_both_publications_and_keeps_the_issuer(self):
+        filing = self.load()
+        self.assertEqual((filing.court_id, filing.published_case_name), ("nvd", self.caption))
+        self.assertEqual(filing.published_transfer_source_url, self.source_url)
+        for invalid in (
+            {"court_id": "flmd"}, {"pacer_case_id": "4321"}, {"document_number": 6},
+            {"attachment_number": 1}, {"published_transfer_source_url": self.source_url.replace("-6-6-", "-6-1-6-")},
+            {"published_transfer_source_url": self.source_url.replace("flmd", "nvd")},
+            {"published_pdf_url": self.url.replace("/recap/", "/misc/")},
+            {"published_docket_number": "3:26-cr-00450", "published_defendant_number": 1},
+            {"published_transfer_pdf_sha256": "unconfirmed"}, {"published_case_name": ""},
+            {"published_case_name": self.caption + "\nVerified caption"},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "public court identity"):
+                self.load(**invalid)
+
+    def test_requires_distinct_public_issuing_docket_and_detects_a_receiving_copy(self):
+        filing = self.load()
+        base = {
+            "pk": filing.docket_id, "case_name": "", "docket_number": self.docket_number,
+            "docket_number_raw": "3:26-cv-450-AB-CD", "date_filed": date(2026, 11, 13),
+            "blocked": False, "date_blocked": None,
+        }
+        receiving = SimpleNamespace(
+            pk=102, cluster=SimpleNamespace(docket_id=108, blocked=False, date_filed=filing.date_filed),
+            main_version_id=None, download_url=self.source_url, sha1="c" * 40, local_path=Path(),
+        )
+        issued = SimpleNamespace(
+            pk=intake.NATIVE_ID_FLOOR,
+            cluster=SimpleNamespace(docket_id=filing.docket_id, blocked=False, date_blocked=None,
+                                    date_filed=filing.date_filed, source=intake.ClusterSources.DIRECT_COURT_INPUT),
+            main_version_id=None, download_url=self.source_url, sha1=filing.sha1, local_path=Path(),
+        )
+        for changes, holdings, expected in (
+            ({}, [], "ready"),
+            ({"blocked": None}, [], "docket_policy_hold"),
+            ({"docket_number_raw": "3:26-cv-00451"}, [], "docket_identity_unavailable"),
+            ({"date_filed": date(2026, 11, 19)}, [], "docket_identity_unavailable"),
+            ({}, [receiving], "existing_source_conflict"),
+            ({}, [issued], "official_existing"),
+        ):
+            with (
+                self.subTest(changes=changes, expected=expected),
+                patch.object(intake.Docket.objects, "filter") as lookup,
+                patch.object(intake.Opinion.objects, "select_related") as opinions,
+            ):
+                lookup.return_value.select_related.return_value.order_by.return_value = [SimpleNamespace(**{**base, **changes})]
+                opinions.return_value.filter.side_effect = [holdings, []]
+                self.assertEqual(intake.disposition(filing)[2], expected)
+                lookup.assert_called_once_with(court_id="nvd", pacer_case_id="1234")
+
+    def test_case_caption_fallback_only_applies_to_the_new_cluster(self):
+        filing = self.load()
+        for native, expected in (("", self.caption), ("Existing Case v. Example Defendant", "Existing Case v. Example Defendant")):
+            docket = SimpleNamespace(case_name=native, case_name_short="Existing", docket_number=self.docket_number,
+                                     blocked=False, court=object())
+            native_id = intake.NATIVE_ID_FLOOR
+            opinion, cluster = SimpleNamespace(pk=native_id), SimpleNamespace(pk=native_id)
+            with (
+                self.subTest(native=native),
+                patch.object(intake, "make_objects", return_value=(docket, [opinion], cluster, [], None)) as make,
+                patch.object(intake, "save_everything"),
+            ):
+                self.assertEqual(intake.save_filing(filing, docket, self.pdf), opinion)
+                self.assertEqual(make.call_args.args[0]["case_names"], expected)
+                self.assertEqual(make.call_args.args[2][0][0]["download_urls"], self.source_url)
+                self.assertIs(make.call_args.kwargs["resolved_docket"], docket)
+                self.assertEqual(docket.case_name, native)
+
+
 class ReadOnlyReceiptTest(TestCase):
     def test_main_and_attachment_have_distinct_native_paths(self):
         main_path, family = prepare.native_document_paths("ca10", "12345", 15)
