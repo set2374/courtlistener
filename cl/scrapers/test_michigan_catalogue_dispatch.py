@@ -1,11 +1,15 @@
+from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from django.core.management.base import CommandError
+from django.db.models import Q
 from django.test import SimpleTestCase
+from juriscraper.lib.exceptions import InvalidDocumentError
 from juriscraper.opinions.united_states.state import michigan_business_catalogue as michigan
 
 from cl.scrapers.management.commands import cl_scrape_opinions as scraper
+from cl.search.cluster_sources import ClusterSources
 
 
 def listing(circuit, serial, **overrides):
@@ -110,3 +114,53 @@ class MichiganCatalogueDispatchTests(SimpleTestCase):
         self.assertIn("publisher declined the request", error)
         self.assertTrue(any(f"Enabled scraper module failed: {michigan.Site.circuit_source_id(3)}" in line for line in logs))
         self.assertFalse(any(michigan.Site.circuit_source_id(6) in line for line in logs))
+
+    async def test_native_checkpoint_holds_a_wrong_docket_or_nearby_day(self):
+        row = listing(3, 1)
+        url, day = row["url"], row["catalogue_date"]
+        court = SimpleNamespace(pk="micirct3")
+        digest = "a" * 40
+        cases = (
+            ("2026-000001-CB", day, True),
+            ("2026-000011-CB", day, False),
+            ("2026-000001-CB", day - timedelta(days=1), False),
+        )
+        async with michigan.Site() as site:
+            await site.bind_circuit(3, [row])
+            for docket, filed, accepted in cases:
+                query = Mock()
+                query.annotate.return_value = query
+                query.values_list.return_value = query
+                query.iterator.return_value = iter([
+                    (url, court.pk, docket, filed, 10, digest, "original.pdf", 85,
+                     False, None, False, None, None, "Unpublished", ClusterSources.COURT_WEBSITE),
+                ])
+                holds = set()
+                with (
+                    self.subTest(docket=docket, filed=filed),
+                    patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=query))),
+                    patch.object(scraper.Command, "stored_archive_digest_matches", return_value=True),
+                ):
+                    results = scraper.Command.published_original_checkpoint(
+                        site, court, linked_archive=True, held_urls=holds,
+                    )
+                self.assertEqual(results, {url: (10, digest, 85)} if accepted else {})
+                self.assertEqual(holds, set() if accepted else {url})
+
+    def test_raw_number_is_a_conflict_candidate_without_binding_an_alias(self):
+        source = michigan.Site()
+        docket = "26-001477-CB"
+        stored = SimpleNamespace(docket_number="2026-1477-CB", blocked=False, date_blocked=None)
+        query = Mock(only=Mock(return_value=[stored]))
+        court = SimpleNamespace(pk="micirct3")
+        pattern = source.publisher_docket_family(docket)
+        with patch.object(scraper, "Docket", objects=Mock(filter=Mock(return_value=query))) as model:
+            with self.assertRaisesRegex(InvalidDocumentError, "family needs identity review"):
+                scraper.Command.check_archive_docket_edition(
+                    source, {"docket_numbers": docket, "case_dates": date(2026, 12, 2)},
+                    court, {"official.pdf"}, linked_archive=True,
+                )
+        model.objects.filter.assert_called_once_with(
+            Q(docket_number__iregex=pattern) | Q(docket_number_raw__iregex=pattern),
+            court=court,
+        )

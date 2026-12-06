@@ -16,3 +16,22 @@ Root-Cause Review:
 - Fix strategy: Repair the source-to-court routing contract by separating the statewide publisher locator from the docket court identity. Inventory the collector and circuit IDs, partition one validated publisher snapshot without dropping rows, and dispatch only through the corresponding enabled native court checkpoint.
 - Regression test: `cl/scrapers/test_michigan_catalogue_dispatch.py` checks single collection, per-circuit dispatch, disabled and unassigned inventory, stop-on-denial and coverage log identity. The EX131 replay covers the 4,620-row official snapshot and existing linked archive regression tests.
 - Blast radius: The special dispatch runs only when the paired source is registered and enabled. Activation also requires the deployed circuit registry flags and a scheduled sweep receipt. The existing cautious same-day edition behavior remains in force.
+
+## Native checkpoint identity
+
+Native-Code-First Review:
+- Need: Reuse court-stored files only with the correct publisher identity and find stale or differently spelled dockets before writing.
+- Search: Read `cl/scrapers/management/commands/cl_scrape_opinions.py` at original checkpoint and docket resolution and the sibling `juriscraper/opinions/united_states/state/michigan_business_catalogue.py` at source binding.
+- Native option: Keep the current digest, public-access, same-day edition, and court-scoped docket guards. Use the installed Django ORM Q filter and its native PostgreSQL iregex lookup from the dependency in pyproject.toml.
+- Gap: A generic linked-archive checkpoint permits a three-day difference and a nonempty docket. Its candidate search only checks the normalized stored docket field.
+- Decision: Extend the opt-in linked archive policy with a source-specific checkpoint predicate and raw-field conflict search.
+- Duplication check: The source adapter interprets its published tokens and exact filing day. The engine retains the existing database and file verification steps.
+
+Root-Cause Review:
+- Symptom: A native row on the right URL can appear up to date with the wrong docket or day, and equivalent local docket spellings can escape collision detection.
+- Root cause: Publisher URL identity, docket formatting and native storage are different source contracts. The generic archive path assumes URL and nearby date are enough for all document-identified sources.
+- Evidence: The frozen Michigan catalogue has 647 year-spelling and 92 serial-padding variations. The deployed Michigan roster includes consolidated dockets and court-specific prefixes.
+- Scope: The affected class is linked originals from the Michigan catalogue. Ordinary linked sources keep their original date tolerance, and non-opted-in archive lookups keep their existing semantics.
+- Fix strategy: Enforce the source identity contract by resolving the original catalogue row before any stored-file credit. Search both native docket fields for possible duplicate families and retain the engine's literal docket identity requirement.
+- Regression test: The regression tests in `cl/scrapers/test_michigan_catalogue_dispatch.py` check stored-date and docket conflicts and raw-field discovery. The existing linked and qualified archive suites cover unchanged checkpoint behavior.
+- Blast radius: Source-specific opt-in. Cases with ambiguous stored docket families or inconsistent metadata remain visible holds and no other source uses the stricter rule.

@@ -23,7 +23,7 @@ from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.management.base import CommandError
 from django.db import transaction
-from django.db.models import Value
+from django.db.models import Q, Value
 from django.db.models.functions import Length, Replace, Substr, Trim
 from django.utils.encoding import force_bytes
 from juriscraper.lib.exceptions import BadContentError, InvalidDocumentError
@@ -1101,6 +1101,7 @@ class Command(ScraperCommand):
             )
         checkpoint = {}
         public_files = {}
+        publisher_matches = getattr(site, "publisher_checkpoint_matches", None)
         for row in matches.iterator(chunk_size=500):
             (
                 stored_url, court_id, docket, filed, pk, digest, path, chars,
@@ -1113,6 +1114,7 @@ class Command(ScraperCommand):
                 if (
                     url in held_urls or url in checkpoint or court_id != court.pk
                     or not docket or not filed or not 0 <= (listed_date - filed).days <= 3
+                    or (publisher_matches is not None and not publisher_matches(url, docket, filed))
                     or len(digest) != 40 or not path
                     or tuple(linked_identity) != ("Unpublished", ClusterSources.COURT_WEBSITE)
                     or cluster_blocked is not (cluster_date is not None)
@@ -1296,8 +1298,11 @@ class Command(ScraperCommand):
     @staticmethod
     def check_archive_docket_edition(site, item, court, edition_urls, *, linked_archive=False) -> Docket | None:
         pattern = site.publisher_docket_family(item["docket_numbers"])
+        fields = Q(docket_number__iregex=pattern)
+        if getattr(site, "publisher_match_raw_docket", False) is True:
+            fields |= Q(docket_number_raw__iregex=pattern)
         families = list(
-            Docket.objects.filter(court=court, docket_number__iregex=pattern)
+            Docket.objects.filter(fields, court=court)
             .only("pk", "court_id", "blocked", "date_blocked", "docket_number",
                   "docket_number_raw", "case_name")
         )
