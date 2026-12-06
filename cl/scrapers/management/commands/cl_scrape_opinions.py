@@ -5,6 +5,7 @@ import signal
 import sys
 import time
 import traceback
+from collections import Counter
 import unicodedata
 from datetime import date, timedelta
 from functools import cache
@@ -78,6 +79,9 @@ TRANSIENT_SOURCE_ERRORS = (httpx.TransportError, TransientOpinionSourceError)
 DELAWARE_CCLD = re.compile(
     r"([A-Z][0-9]{2}C-[0-9]{2}-[0-9]{3})[ -]([A-Z]{3}) CCLD", re.I
 )
+
+
+MICHIGAN_CATALOGUE = "juriscraper.opinions.united_states.state.michigan_business_catalogue"
 
 
 CA9_SOURCES = frozenset(
@@ -578,19 +582,28 @@ class Command(ScraperCommand):
         )
 
     @staticmethod
-    def build_source_inventory(module_strings: list[str]) -> dict[str, Any]:
-        """Return native source identities without fetching publisher data."""
-        sources = []
-        unmatched_courts = []
+    def inventory_sources(module_strings):
         for module_string in module_strings:
             package, module = module_string.rsplit(".", 1)
             mod = __import__(
                 f"{package}.{module}", globals(), locals(), [module]
             )
             site = mod.Site()
-            source_id = module_string
             court_id = site.court_id.split(".")[-1].split("_")[0]
             court = Court.objects.get(id=court_id)
+            yield module_string, court, True, site
+            if module_string == MICHIGAN_CATALOGUE:
+                for circuit in site.catalogue_circuits:
+                    child = Court.objects.get(id=f"micirct{circuit}")
+                    yield site.circuit_source_id(circuit), child, court.has_opinion_scraper, site
+
+    @staticmethod
+    def build_source_inventory(module_strings: list[str]) -> dict[str, Any]:
+        """Return native source identities without fetching publisher data."""
+        sources = []
+        unmatched_courts = []
+        for source_id, court, parent_enabled, site in Command.inventory_sources(module_strings):
+            court_id = court.id
             court_matches = find_court_by_id(court_id)
             if not court_matches:
                 unmatched_courts.append(court_id)
@@ -598,7 +611,7 @@ class Command(ScraperCommand):
                 {
                     "source_id": source_id,
                     "court_id": court_id,
-                    "enabled": court.has_opinion_scraper,
+                    "enabled": parent_enabled and court.has_opinion_scraper,
                     "court": {
                         "id": court.id,
                         "full_name": court.full_name,
@@ -1519,6 +1532,9 @@ class Command(ScraperCommand):
     )
     async def parse_and_scrape_site(self, mod, options: dict):
         try:
+            if mod.__name__ == MICHIGAN_CATALOGUE:
+                await self.scrape_michigan_catalogue(mod, options["full_crawl"])
+                return
             site = await mod.Site(save_response_fn=save_response).parse()
         except httpx.HTTPStatusError as exc:
             if 500 <= exc.response.status_code < 600:
@@ -1531,6 +1547,60 @@ class Command(ScraperCommand):
                 f"{site.court_id}: {held_originals} publisher row(s) "
                 "held without a verified original"
             )
+
+    async def scrape_michigan_catalogue(self, mod, full_crawl: bool):
+        """Collect statewide once and use the native writer for each enabled circuit."""
+        async with mod.Site(save_response_fn=save_response) as site:
+            rows = await site.collect()
+            circuits, holds = mod.partition_catalogue(rows)
+            held_circuits = Counter(row["circuit"] for _, row in holds)
+            logger.info("%s: Successfully found %s items.", mod.__name__, len(rows))
+
+            court_ids = [f"micirct{circuit}" for circuit in site.catalogue_circuits]
+            enabled = {
+                court_id
+                async for court_id in Court.objects.filter(
+                    pk__in=court_ids, has_opinion_scraper=True
+                ).values_list("pk", flat=True)
+            }
+            failed = []
+            disabled = {}
+            for circuit in site.catalogue_circuits:
+                batch = circuits.get(circuit, [])
+                if f"micirct{circuit}" not in enabled:
+                    if batch:
+                        disabled[circuit] = len(batch)
+                    continue
+                source_id = site.circuit_source_id(circuit)
+                logger.info("Starting enabled scraper module: %s", source_id)
+                try:
+                    if batch:
+                        await site.bind_circuit(circuit, batch)
+                        await self.scrape_court(site, full_crawl)
+                    elif held_circuits[None]:
+                        raise CommandError("Cannot certify an empty circuit from an incomplete roster")
+                    else:
+                        logger.info("%s: Successfully found 0 items.", source_id)
+                    if held_circuits[circuit]:
+                        raise CommandError(
+                            f"{held_circuits[circuit]} listed originals need identity review"
+                        )
+                except CommandError as exc:
+                    failed.append(source_id)
+                    logger.error("Enabled scraper module failed: %s", source_id)
+                    logger.warning("%s: %s", source_id, exc)
+                except Exception as exc:
+                    logger.error("Enabled scraper module failed: %s", source_id)
+                    raise CommandError(f"Michigan source stopped at {source_id}: {exc}") from exc
+
+            if failed or holds or disabled:
+                reasons = dict(Counter(reason for reason, _ in holds))
+                raise CommandError(
+                    "Michigan catalogue incomplete. "
+                    f"Held listings by reason: {reasons}. "
+                    f"Disabled circuit listing counts: {disabled}. "
+                    f"Failed circuit sources: {', '.join(failed) or 'none'}."
+                )
 
     def handle(self, *args, **options):
         super().handle(*args, **options)
