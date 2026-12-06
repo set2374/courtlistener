@@ -100,3 +100,67 @@ class LinkedPublisherOriginalsTests(SimpleTestCase):
             with self.assertRaises(InvalidDocumentError):
                 await scraper.Command().link_publisher_document(site, listed(), COURT, True)
         site.identify_publisher_document.assert_not_called()
+
+    async def test_stamp_retry_rasterizes_only_page_one_and_keeps_original_bytes(self):
+        hold = InvalidDocumentError("date hold")
+        site = SimpleNamespace(
+            download_content=AsyncMock(return_value=ORIGINAL),
+            identify_publisher_document=Mock(side_effect=[hold, (DOCKET, LISTED)]),
+            needs_publisher_clerk_stamp_ocr=Mock(return_value=True),
+        )
+        raster = b"%PDF-1.7\nimage-only page"
+        responses = {
+            "document-extract": Mock(json=Mock(return_value={"content": "original text"})),
+            "document-bitonal-first-page": Mock(content=raster),
+            "document-extract-ocr": Mock(json=Mock(return_value={
+                "content": "first page stamp", "page_count": 1, "extracted_by_ocr": True,
+            })),
+        }
+        uploads = []
+
+        async def doctor(service, **kwargs):
+            uploads.append((service, kwargs.pop("file").read(), kwargs))
+            return responses[service]
+
+        command = scraper.Command()
+        submitted = listed()
+        docket = SimpleNamespace(pk=30)
+        with (
+            patch.object(scraper, "microservice", doctor),
+            patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=SimpleNamespace(aexists=AsyncMock(return_value=False))))),
+            patch.object(command, "check_archive_docket_edition", return_value=docket),
+        ):
+            result, resolved = await command.link_publisher_document(site, submitted, COURT, True)
+        self.assertEqual(result["content"], ORIGINAL)
+        self.assertIs(resolved, docket)
+        site.needs_publisher_clerk_stamp_ocr.assert_called_once_with(hold)
+        site.identify_publisher_document.assert_called_with(submitted, "original text", first_page_ocr="first page stamp")
+        self.assertEqual(uploads, [
+            ("document-extract", ORIGINAL, {"file_type": "pdf"}),
+            ("document-bitonal-first-page", ORIGINAL, {
+                "file_type": "pdf",
+                "data": {"first_page": 1, "last_page": 1, "dpi": 300, "total_timeout": 12},
+            }),
+            ("document-extract-ocr", raster, {"file_type": "pdf", "params": {"ocr_available": True}}),
+        ])
+
+    async def test_clerk_stamp_retry_requires_source_opt_in_and_verified_ocr(self):
+        response = Mock(json=Mock(return_value={"content": "original text"}))
+        site = SimpleNamespace(
+            download_content=AsyncMock(return_value=ORIGINAL),
+            identify_publisher_document=Mock(side_effect=InvalidDocumentError("wrong docket")),
+            needs_publisher_clerk_stamp_ocr=Mock(return_value=False),
+        )
+        with patch.object(scraper, "microservice", AsyncMock(return_value=response)) as doctor:
+            with self.assertRaisesRegex(InvalidDocumentError, "wrong docket"):
+                await scraper.Command().link_publisher_document(site, listed(), COURT, True)
+        self.assertEqual(doctor.await_count, 1)
+        page = Mock(content=ORIGINAL)
+        for result in (
+            {"content": "not native OCR", "page_count": 1, "extracted_by_ocr": False},
+            {"content": "multiple pages", "page_count": 2, "extracted_by_ocr": True},
+        ):
+            ocr = Mock(json=Mock(return_value=result))
+            with self.subTest(result=result), patch.object(scraper, "microservice", AsyncMock(side_effect=[page, ocr])):
+                with self.assertRaisesRegex(InvalidDocumentError, "verified OCR"):
+                    await scraper.Command.publisher_first_page_ocr(ORIGINAL)

@@ -5,6 +5,7 @@ import signal
 import sys
 import time
 import traceback
+from asyncio import timeout
 from collections import Counter
 import unicodedata
 from datetime import date, timedelta
@@ -980,6 +981,42 @@ class Command(ScraperCommand):
         newest = rotate_selection(recent, 12)
         return set(newest + rotate_selection(historical, 16 - len(newest)))
 
+    @staticmethod
+    async def publisher_first_page_ocr(content):
+        """Render one image-only page and read its clerk stamp using Doctor."""
+        try:
+            async with timeout(30):
+                with BytesIO(content) as original:
+                    page = await microservice(
+                        "document-bitonal-first-page",
+                        file=original,
+                        file_type="pdf",
+                        data={"first_page": 1, "last_page": 1, "dpi": 300, "total_timeout": 12},
+                    )
+                page.raise_for_status()
+                if not page.content.startswith(b"%PDF-") or len(page.content) > 4_000_000:
+                    raise InvalidDocumentError("Publisher first page did not return a bounded PDF")
+                with BytesIO(page.content) as raster:
+                    ocr = await microservice(
+                        "document-extract-ocr",
+                        file=raster,
+                        file_type="pdf",
+                        params={"ocr_available": True},
+                    )
+                ocr.raise_for_status()
+                result = ocr.json()
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise InvalidDocumentError("Publisher first-page OCR timed out") from exc
+        text = result.get("content") if isinstance(result, dict) else None
+        if (
+            not isinstance(text, str)
+            or not text.strip()
+            or result.get("page_count") != 1
+            or result.get("extracted_by_ocr") is not True
+        ):
+            raise InvalidDocumentError("Publisher first page did not return verified OCR")
+        return text
+
     async def link_publisher_document(self, site, item, court, ocr_available):
         content = await site.download_content(item["download_urls"], media_root=settings.MEDIA_ROOT)
         with BytesIO(content) as original:
@@ -999,7 +1036,16 @@ class Command(ScraperCommand):
             text = extraction.get("content")
         if not isinstance(text, str) or not text.strip():
             raise InvalidDocumentError("Publisher original has no extracted text")
-        docket, filed = site.identify_publisher_document(item, text)
+        try:
+            docket, filed = site.identify_publisher_document(item, text)
+        except InvalidDocumentError as exc:
+            needs_stamp = getattr(site, "needs_publisher_clerk_stamp_ocr", None)
+            if not (ocr_available and needs_stamp and needs_stamp(exc)):
+                raise
+            stamp_text = await self.publisher_first_page_ocr(content)
+            docket, filed = site.identify_publisher_document(
+                item, text, first_page_ocr=stamp_text
+            )
         item = dict(item, docket_numbers=docket, case_dates=filed, content=content)
         if await Opinion.objects.filter(sha1=sha1(content)).aexists():
             raise InvalidDocumentError("Publisher original digest already has a stored identity")

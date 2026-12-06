@@ -71,6 +71,10 @@ MICROSERVICE_URLS = {
         "url": f"{DOCTOR_HOST}/convert/pdf/thumbnail/",
         "timeout": 120,
     },
+    "document-bitonal-first-page": {
+        "url": f"{DOCTOR_HOST}/convert/pdf/bitonal/",
+        "timeout": 18,
+    },
     "images-to-pdf": {
         "url": f"{DOCTOR_HOST}/convert/images/pdf/",
         "timeout": 60 * 10,
