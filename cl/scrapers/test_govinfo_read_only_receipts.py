@@ -66,6 +66,52 @@ class WestVirginiaReceiptTest(TestCase):
         url = self.url.replace("order%20for%20publication", "order%2C%20%28court%27s%20M%26O%29")
         self.assertEqual(self.load(published_pdf_url=url).published_pdf_url, url)
 
+    def test_defendant_number_belongs_to_a_west_virginia_criminal_receipt(self):
+        number = self.docket_number.replace("-cv-", "-cr-")
+        filing = self.load(published_docket_number=number, published_defendant_number=2)
+        self.assertEqual(filing.published_defendant_number, 2)
+        for invalid in (None, "2", True, 0, -2, 32768):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "public court identity"):
+                self.load(published_docket_number=number, published_defendant_number=invalid)
+        with self.assertRaisesRegex(ValueError, "public court identity"):
+            self.load(published_defendant_number=2)
+
+    def test_numbered_docket_must_be_unique_and_uncontested(self):
+        number = self.docket_number.replace("-cv-", "-cr-")
+        filing = self.load(published_docket_number=number, published_defendant_number=2)
+        chosen = SimpleNamespace(
+            pk=filing.docket_id, case_name="Public case", docket_number=number,
+            docket_number_raw=number, docket_number_core="1900710", federal_defendant_number=2,
+            blocked=False, date_blocked=None, date_filed=date(2019, 1, 2),
+        )
+        competitor = SimpleNamespace(
+            pk=100, docket_number=number, docket_number_raw=number, federal_defendant_number=2,
+        )
+        lead = SimpleNamespace(
+            pk=101, docket_number=number, docket_number_raw=number, federal_defendant_number=None,
+        )
+        holding = SimpleNamespace(
+            pk=812, cluster=SimpleNamespace(docket_id=lead.pk, date_filed=filing.date_filed),
+            main_version_id=None, download_url="", sha1="", local_path=Path(),
+        )
+        for siblings, holdings, expected in (
+            ([chosen, lead], [], "ready"),
+            ([lead, competitor], [], "docket_identity_unavailable"),
+            ([chosen, competitor], [], "docket_identity_unavailable"),
+            ([chosen, lead], [holding], "unidentified_same_day_opinion"),
+        ):
+            with (
+                self.subTest(siblings=siblings, holdings=holdings),
+                patch.object(intake.Docket.objects, "filter") as lookup,
+                patch.object(intake.Opinion.objects, "select_related") as opinions,
+            ):
+                family, group = MagicMock(), MagicMock()
+                lookup.side_effect = [family, group]
+                family.select_related.return_value.order_by.return_value = [chosen]
+                group.order_by.return_value = siblings
+                opinions.return_value.filter.side_effect = [[], holdings]
+                self.assertEqual(intake.disposition(filing)[2], expected)
+
     def test_native_disposition_requires_one_public_matching_docket(self):
         filing = self.load()
         base = {

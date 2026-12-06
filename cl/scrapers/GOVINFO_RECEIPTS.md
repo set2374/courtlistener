@@ -54,3 +54,22 @@ Root-Cause Review:
 - Fix strategy: Validate the source directory and URI filename framing before decoding once and checking the decoded filename.
 - Regression test: Test escaped court filename punctuation and rejected path separators, controls, and malformed UTF-8 on EX131.
 - Blast radius: Changes only the existing West Virginia PDF URL validator. No change to GovInfo, Florida, filing evidence or native policy checks.
+
+### Defendant-specific criminal filings
+
+Native-Code-First Review:
+- Need: Admit a public West Virginia criminal decision on the defendant docket that the court's archive and original caption both identify.
+- Search: Checked the existing `cl_import_verified_govinfo.py` docket verifier, the native `federal_defendant_number` field, and exact docket-entry and RECAP matches in production.
+- Native option: Reuse the docket identity resolver, the original public PDF receipt, and the native defendant number stored on each docket.
+- Gap: The original ECF stamp identifies the base case. Several public native dockets share that base case and the lead defendant's case name.
+- Decision: Extend the existing West Virginia receipt with the corroborated defendant number and require a unique native binding at application time.
+- Duplication check: The existing importer verifies the receipt and performs every write. The defendant field avoids a parallel docket resolver or writer.
+
+Root-Cause Review:
+- Symptom: Four public stamped criminal opinions remain held even though the published caption and archive agree on a specific defendant.
+- Root cause: The public source and native docket model encode defendant scope separately from the base docket number on the ECF stamp.
+- Evidence: EX131 `docket-audit-proof.sha256` and `corroborate-entry-proof.sha256` capture matching original captions and one native defendant number per filing.
+- Scope: Explicitly numbered West Virginia criminal defendants with unique public native bindings. Unnumbered and conflicting criminal docket families, blocked case families, and unknown same-day holdings remain protected.
+- Fix strategy: Validate the corroborated defendant number in the existing receipt contract and resolve its current docket before writing. Check sibling dockets for competing holdings.
+- Regression test: The native receipt tests verify wrong defendants, duplicate defendant dockets, privacy flags, and an unknown same-day holding on a sibling docket.
+- Blast radius: Scoped to explicit West Virginia defendant receipts. Previously staged receipts retain their original format and admission rules.

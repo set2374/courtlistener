@@ -69,6 +69,7 @@ class Filing:
     existing_opinion_id: int | None = None
     attachment_number: int = 0
     published_docket_number: str | None = None
+    published_defendant_number: int | None = None
 
     @property
     def identity(self):
@@ -181,11 +182,14 @@ def check_identity_sequence():
 
 def valid_published_docket(receipt, required):
     if not required:
-        return "published_docket_number" not in receipt
+        return not {"published_docket_number", "published_defendant_number"}.intersection(receipt)
     value = receipt.get("published_docket_number")
-    return isinstance(value, str) and re.fullmatch(
-        r"[0-9]+:[0-9]{2}-(?:cv|cr)-[0-9]{5}", value,
-    ) is not None
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+:[0-9]{2}-(?:cv|cr)-[0-9]{5}", value):
+        return False
+    if "published_defendant_number" not in receipt:
+        return True
+    defendant = receipt["published_defendant_number"]
+    return "-cr-" in value and type(defendant) is int and 1 <= defendant <= 32767
 
 
 def docket_identity(value):
@@ -210,6 +214,22 @@ def matches_flmd_docket(docket, source, filed):
     if docket.date_filed is not None:
         return docket.date_filed.year == int(source["year"]) and docket.date_filed <= filed
     return True
+
+
+def wvsd_defendant_dockets(docket, identity, defendant, *, lock):
+    dockets = Docket.objects.filter(
+        court_id="wvsd", docket_number_core=docket.docket_number_core,
+    ).order_by("pk")
+    if lock:
+        dockets = dockets.select_for_update(of=("self",))
+    siblings = [
+        row for row in dockets
+        if identity in (docket_identity(row.docket_number), docket_identity(row.docket_number_raw))
+    ]
+    matching = [row for row in siblings if row.federal_defendant_number == defendant]
+    if len(matching) != 1 or matching[0].pk != docket.pk:
+        return None
+    return {row.pk for row in siblings}
 
 
 def disposition(filing, *, lock=False, known_opinions=()):
@@ -253,11 +273,19 @@ def disposition(filing, *, lock=False, known_opinions=()):
             return None, None, "docket_identity_unavailable"
     if florida and not matches_flmd_docket(docket, florida, filing.date_filed):
         return None, None, "docket_identity_unavailable"
-    if west_virginia and (
-        not matches_native_docket(docket, docket_identity(west_virginia))
-        or docket.date_filed is not None and docket.date_filed > filing.date_filed
-    ):
-        return None, None, "docket_identity_unavailable"
+    holding_docket_ids = set(family)
+    if west_virginia:
+        identity = docket_identity(west_virginia)
+        if not matches_native_docket(docket, identity) or (
+            docket.date_filed is not None and docket.date_filed > filing.date_filed
+        ):
+            return None, None, "docket_identity_unavailable"
+        if filing.published_defendant_number is not None:
+            holding_docket_ids = wvsd_defendant_dockets(
+                docket, identity, filing.published_defendant_number, lock=lock,
+            )
+            if holding_docket_ids is None:
+                return None, None, "docket_identity_unavailable"
 
     exact_path = other_document_path = None
     if pacer_case_id:
@@ -269,7 +297,7 @@ def disposition(filing, *, lock=False, known_opinions=()):
     if lock:
         opinions = opinions.select_for_update(of=("self",)).order_by("pk")
     holdings = {opinion.pk: opinion for opinion in opinions.filter(direct)}
-    for opinion in opinions.filter(cluster__docket_id__in=family, main_version__isnull=True):
+    for opinion in opinions.filter(cluster__docket_id__in=holding_docket_ids, main_version__isnull=True):
         holdings.setdefault(opinion.pk, opinion)
     official = []
     provider = []
@@ -303,7 +331,7 @@ def disposition(filing, *, lock=False, known_opinions=()):
             return None, None, "existing_source_conflict"
         elif (
             opinion.cluster.date_filed == filing.date_filed
-            and not (other_document_path and other_document_path.fullmatch(path))
+            and (opinion.cluster.docket_id not in family or not (other_document_path and other_document_path.fullmatch(path)))
             and opinion.pk not in known_opinions
         ):
             unknown_same_day = True
