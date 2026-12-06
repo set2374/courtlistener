@@ -16,3 +16,22 @@ Root-Cause Review:
 - Fix strategy: Enforce the native identity invariant by constraining each historical receipt to an already held opinion and fail its case-day closed if native disposition no longer confirms the exact holding.
 - Regression test: The unit test cl/scrapers/test_govinfo_read_only_receipts.py covers exact, missing, mismatched, and policy-held companions on EX131.
 - Blast radius: A failed historical identity holds its docket-day. Regular batches maintain the old wire representation, and a legacy importer is rejected before sending a new read-only batch.
+
+## Southern District of West Virginia filing receipts
+
+Native-Code-First Review:
+- Need: Import six official decisions whose first-page court stamps and independently resolved native dockets confirm an unfilled coverage gap.
+- Search: Checked the installed district Site registry, cl/scrapers/management/commands/cl_scrape_opinions.py, cl/scrapers/management/commands/cl_import_verified_govinfo.py and the Library's scripts/verify_govinfo_filing_stamps.py and scripts/stage_govinfo_intake.py.
+- Native option: Reuse verified filing receipts, bounded PDF staging, the native docket-family and opinion disposition, and make_objects/save_everything.
+- Gap: The independent public PDF directory is missing from native source admission. Its filenames lack a dependable filing identity. The court-stamped docket is needed at the native admission boundary.
+- Decision: Extend the existing importer to admit only the verified court publisher hostname and path for wvsd, requiring a proven docket value in the receipt. Bind that value back to the unique native docket and enforce the direct-source privacy and duplicate gates.
+- Duplication check: Extend one intake command with source admission and docket corroboration. Existing files, storage, search and extraction remain in use.
+
+Root-Cause Review:
+- Symptom: Six stamped current-year court orders map to unique native dockets with no matching opinion or RECAP entry.
+- Root cause: The native source admission contract excludes the court's official opinion archive. The court is also outside the GovInfo publisher roster and has no installed district scraper.
+- Evidence: Archived year filter conserves 20 links. exact-filing-proof.sha256 records original digests, court stamps, and read-only native docket results for the missing orders.
+- Scope: First-page ECF stamped civil and criminal orders from the exact official public opinion directory, on one unique public native docket per filing. Compound cases, ambiguous native families, malformed URLs, historical aliases, and privacy holds demand resolution before admission.
+- Fix strategy: Extend the source admission contract with exact publisher and native docket corroboration using the existing host-side verifier. Reuse existing sequence, checksum, duplicate, extraction and transactional paths.
+- Regression test: EX131 test cases cover new scope acceptance, wrong source, docket mismatch, missing corroboration, cross-source scope, and blocked or ambiguous families. Read-only preflight binds the actual six originals.
+- Blast radius: Scoped support in the existing native intake command. Activate only alongside the reviewed Library source verification and approved native source pin.

@@ -14,6 +14,80 @@ from cl.scrapers.management.commands import cl_import_verified_govinfo as intake
 from cl.scrapers.management.commands import cl_prepare_govinfo_filings as prepare
 
 
+class WestVirginiaReceiptTest(TestCase):
+    url = "https://www.wvsd.uscourts.gov/sites/wvsd/files/opinions/order%20for%20publication.pdf"
+    docket_number = "3:19-cv-00710"
+    pdf = b"%PDF-synthetic public decision"
+
+    def load(self, **updates):
+        receipt = {
+            "docket_id": 99,
+            "court_id": "wvsd",
+            "pacer_case_id": "1234",
+            "published_docket_number": self.docket_number,
+            "published_pdf_url": self.url,
+            "date_filed": "2026-07-09",
+            "document_number": 687,
+            "sha1": sha1(self.pdf).hexdigest(),
+            **updates,
+        }
+        with TemporaryDirectory() as directory:
+            batch = Path(directory) / "batch.json"
+            (batch.parent / "govinfo-99-687.pdf").write_bytes(self.pdf)
+            batch.write_text(json.dumps([{"receipt": receipt, "sha256": sha256(self.pdf).hexdigest()}]))
+            ((filing, _),) = intake.load_batch(batch)
+        return filing
+
+    def test_receipt_requires_exact_publisher_and_numbered_docket(self):
+        self.assertEqual(self.load().published_docket_number, self.docket_number)
+        for updates in (
+            {"published_docket_number": None},
+            {"published_docket_number": "3:19-00710"},
+            {"published_docket_number": "3:19-cv-00710-1"},
+            {"court_id": "wvnd"},
+            {"pacer_case_id": None},
+            {"attachment_number": 1},
+            {"published_pdf_url": self.url + "?other=1"},
+            {"published_pdf_url": self.url.replace("%20", "%2F")},
+            {"published_pdf_url": self.url.replace("/sites/wvsd/", "/sites/wvnd/")},
+            {"published_pdf_url": self.url.replace("www.wvsd.", "www.wvsd.evil.")},
+            {"court_id": "flmd", "published_pdf_url": "https://ecf.flmd.uscourts.gov/cgi-bin/show_public_doc?2019-00710-687-3-cv"},
+        ):
+            with self.subTest(updates=updates), self.assertRaisesRegex(ValueError, "public court identity"):
+                self.load(**updates)
+
+    def test_native_disposition_requires_one_public_matching_docket(self):
+        filing = self.load()
+        base = {
+            "pk": filing.docket_id,
+            "case_name": "Public court case",
+            "docket_number": self.docket_number,
+            "docket_number_raw": "3:19-cv-710-Judge",
+            "date_filed": date(2019, 3, 15),
+            "blocked": False,
+            "date_blocked": None,
+        }
+        for updates, additional, expected in (
+            ({}, [], "ready"),
+            ({"docket_number": "5:19-cv-00710"}, [], "docket_identity_unavailable"),
+            ({"docket_number_raw": "3:19-cr-00710"}, [], "docket_identity_unavailable"),
+            ({"date_filed": date(2026, 7, 10)}, [], "docket_identity_unavailable"),
+            ({"blocked": None}, [], "docket_policy_hold"),
+            ({"date_blocked": date(2026, 7, 10)}, [], "docket_policy_hold"),
+            ({}, [{"pk": 100}], "docket_identity_unavailable"),
+            ({}, [{"pk": 100, "blocked": True}], "docket_policy_hold"),
+        ):
+            dockets = [SimpleNamespace(**{**base, **values}) for values in (updates, *additional)]
+            with (
+                self.subTest(updates=updates, additional=additional),
+                patch.object(intake.Docket.objects, "filter") as family,
+                patch.object(intake.Opinion.objects, "select_related") as opinions,
+            ):
+                family.return_value.select_related.return_value.order_by.return_value = dockets
+                opinions.return_value.filter.return_value = []
+                self.assertEqual(intake.disposition(filing)[2], expected)
+
+
 class ReadOnlyReceiptTest(TestCase):
     def test_main_and_attachment_have_distinct_native_paths(self):
         main_path, family = prepare.native_document_paths("ca10", "12345", 15)
