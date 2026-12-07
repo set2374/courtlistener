@@ -14,6 +14,36 @@ from cl.scrapers.management.commands import cl_import_verified_govinfo as intake
 from cl.scrapers.management.commands import cl_prepare_govinfo_filings as prepare
 
 
+class FloridaDocketChronologyTest(TestCase):
+    source = intake.FLMD_PDF_URL.fullmatch(
+        "https://ecf.flmd.uscourts.gov/cgi-bin/show_public_doc?2026-00037-16-3-cv"
+    )
+
+    def test_reassigned_docket_retains_original_filing_date(self):
+        filed = date(2026, 11, 20)
+        for opening in (None, date(2025, 12, 22), date(2026, 1, 7)):
+            with self.subTest(opening=opening):
+                docket = SimpleNamespace(
+                    docket_number="3:26-cv-00037", docket_number_raw="3:26-cv-37",
+                    date_filed=opening,
+                )
+                self.assertTrue(intake.matches_flmd_docket(docket, self.source, filed))
+
+    def test_rejects_inconsistent_dates_and_conflicting_native_number(self):
+        cases = (
+            ("3:26-cv-37", None, date(2025, 12, 31)),
+            ("3:26-cv-37", date(2027, 1, 1), date(2027, 2, 1)),
+            ("3:26-cv-37", date(2026, 11, 21), date(2026, 11, 20)),
+            ("3:25-cv-37", date(2025, 12, 22), date(2026, 11, 20)),
+        )
+        for raw, opening, filed in cases:
+            with self.subTest(raw=raw, opening=opening, filed=filed):
+                docket = SimpleNamespace(
+                    docket_number="3:26-cv-00037", docket_number_raw=raw, date_filed=opening,
+                )
+                self.assertFalse(intake.matches_flmd_docket(docket, self.source, filed))
+
+
 class WestVirginiaReceiptTest(TestCase):
     url = "https://www.wvsd.uscourts.gov/sites/wvsd/files/opinions/order%20for%20publication.pdf"
     docket_number = "3:19-cv-00710"

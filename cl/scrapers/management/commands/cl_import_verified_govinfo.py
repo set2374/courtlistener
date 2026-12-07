@@ -248,12 +248,14 @@ def matches_native_docket(docket, identity):
 
 
 def matches_flmd_docket(docket, source, filed):
-    """Check the court URL against both native forms and the case filing date."""
+    """Bind the assigned docket number and preserve the original opening date."""
     expected = (source["office"], source["year"][-2:], source["kind"], int(source["serial"]))
-    if not matches_native_docket(docket, expected):
+    assigned_year = int(source["year"])
+    if not matches_native_docket(docket, expected) or assigned_year > filed.year:
         return False
     if docket.date_filed is not None:
-        return docket.date_filed.year == int(source["year"]) and docket.date_filed <= filed
+        # A transfer can retain the earlier opening date under a new number.
+        return docket.date_filed.year <= assigned_year and docket.date_filed <= filed
     return True
 
 
