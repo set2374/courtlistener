@@ -226,8 +226,11 @@ def resolve_filing(stamp, court, repeated):
     if direct:
         if all(
             row.main_version_id is None and not row.cluster.blocked and row.cluster.docket_id in family_ids
-            and row.cluster.date_filed == filed for row in direct
+            and row.cluster.date_filed == filed and row.sha1 == stamp["sha1"]
+            for row in direct
         ):
+            # GovInfo can reassign a granule URL to a different filing on the
+            # same docket and date. Only the current PDF digest proves a holding.
             return {"status": "already_held_by_source_or_bytes", "opinion_ids": [row.pk for row in direct]}
         if len(direct) == 1:
             row = direct[0]

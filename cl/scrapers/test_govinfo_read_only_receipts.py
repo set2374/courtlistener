@@ -463,6 +463,11 @@ class ReadOnlyReceiptTest(TestCase):
         cases = (
             ({}, {}, False, False, "already_held_index_private"),
             ({"blocked": False}, {}, False, False, "already_held_by_source_or_bytes"),
+            ({"blocked": False}, {"download_url": "other-edition.pdf"}, False, False,
+             "already_held_by_source_or_bytes"),
+            # Same court, docket, date and current URL can belong to another filing.
+            ({"blocked": False}, {"sha1": "b" * 40}, False, False,
+             "source_or_digest_identity_conflict"),
             ({"date_blocked": None}, {}, False, False, "source_or_digest_identity_conflict"),
             ({"date_filed": date(2026, 12, 1)}, {}, False, False, "source_or_digest_identity_conflict"),
             ({"docket_id": 98}, {}, False, False, "source_or_digest_identity_conflict"),
