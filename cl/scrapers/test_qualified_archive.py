@@ -42,8 +42,8 @@ def queryset(rows):
     return query
 
 
-def stored(url=URL, docket=DOCKET, pk=60, path="true.pdf", digest=DIGEST, flags=PUBLIC):
-    return (url, COURT.pk, docket, FILED, pk, digest, path, 100, *flags)
+def stored(url=URL, docket=DOCKET, pk=60, path="true.pdf", digest=DIGEST, flags=PUBLIC, chars=100):
+    return (url, COURT.pk, docket, FILED, pk, digest, path, chars, *flags)
 
 
 def native_docket(pk, number=DOCKET, caption="Tilton v. Stila Styles, LLC", *, blocked=False):
@@ -52,22 +52,57 @@ def native_docket(pk, number=DOCKET, caption="Tilton v. Stila Styles, LLC", *, b
 
 
 class QualifiedArchiveTest(TestCase):
-    def archive_checkpoint(self, rows, *, originals=None):
+    def archive_checkpoint(self, rows, *, originals=None, verified_links=None):
         query = queryset(rows)
         held = set()
         storage = Mock(
             exists=Mock(return_value=True),
             open=Mock(side_effect=lambda path, mode: BytesIO((originals or {}).get(path, PDF))),
         )
+        lookup = Mock(return_value=query)
+        if verified_links is not None:
+            edges = Mock()
+            edges.values_list.return_value = verified_links
+            lookup.side_effect = (query, edges)
         with (
-            patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=query))) as opinion,
+            patch.object(scraper, "Opinion", objects=Mock(filter=lookup)),
             patch.object(scraper, "default_storage", storage),
         ):
             actual = scraper.Command.published_original_checkpoint(
                 Roster((item(), item(NEXT))), COURT, held_urls=held
             )
-            self.assertIn(ALIAS, opinion.objects.filter.call_args.kwargs["download_url__in"])
+            self.assertIn(ALIAS, lookup.call_args_list[0].kwargs["download_url__in"])
+            if verified_links is not None and len(lookup.call_args_list) > 1:
+                criteria = lookup.call_args.kwargs
+                self.assertEqual(criteria["cluster_id"].name, "main_version__cluster_id")
+                self.assertIs(criteria["main_version__main_version_id__isnull"], True)
         return actual, held
+
+    def test_same_publisher_locator_accepts_a_verified_current_edition(self):
+        older = stored(pk=59, path="historical.pdf", digest="a" * 40, flags=(*PUBLIC[:4], 60))
+        result, holds = self.archive_checkpoint(
+            [older, stored(ALIAS), stored(NEXT, pk=61)],
+            verified_links=[(59, 60)],
+        )
+        self.assertEqual(result, {URL: (60, DIGEST, 100), NEXT: (61, DIGEST, 100)})
+        self.assertEqual(holds, set())
+
+    def test_same_publisher_locator_keeps_unverified_version_families_on_hold(self):
+        older = stored(pk=59, path="historical.pdf", digest="a" * 40, flags=(*PUBLIC[:4], 60))
+        for current, verified_links, originals in (
+            (stored(ALIAS), [], {}),
+            (stored(NEXT), [(59, 60)], {}),
+            (stored(ALIAS, pk=62), [(59, 60)], {}),
+            (stored(ALIAS, chars=0), [(59, 60)], {}),
+            (stored(ALIAS, flags=(False, None, True, FILED, None)), [(59, 60)], {}),
+            (stored(ALIAS), [(59, 60)], {"true.pdf": b"wrong bytes"}),
+        ):
+            with self.subTest(current=current, verified_links=verified_links, originals=originals):
+                result, holds = self.archive_checkpoint(
+                    [older, current], verified_links=verified_links, originals=originals,
+                )
+                self.assertNotIn(URL, result)
+                self.assertEqual(holds, {URL})
 
     def test_exact_public_aliases_count_once_after_actual_bytes_match(self):
         result, holds = self.archive_checkpoint([

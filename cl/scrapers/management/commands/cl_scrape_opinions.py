@@ -23,7 +23,7 @@ from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.management.base import CommandError
 from django.db import transaction
-from django.db.models import Q, Value
+from django.db.models import F, Q, Value
 from django.db.models.functions import Length, Replace, Substr, Trim
 from django.utils.encoding import force_bytes
 from juriscraper.lib.exceptions import BadContentError, InvalidDocumentError
@@ -1242,10 +1242,16 @@ class Command(ScraperCommand):
         matches, lookup_urls, expected, court_id, held_urls, missing_originals, captions=None
     ):
         copies: dict[str, list[ArchiveOriginal]] = {}
+        superseded: dict[int, tuple[str, int]] = {}
         for row in matches:
             stored_url, stored_court, docket, filed, pk, digest, path, chars, *flags = row
             url = lookup_urls[stored_url]
             official, official_date = expected[url]
+            main_version = flags[4] if court_id == "delsuperct" else None
+            if main_version is not None:
+                # Apply the same court, docket, date and access checks before
+                # considering the superseded row for a current-edition link.
+                flags[4] = None
             # Existing Delaware public opinions can carry the Library's index
             # privacy marker. Checking their stored bytes must preserve it.
             private_since = flags[1] if (
@@ -1277,8 +1283,26 @@ class Command(ScraperCommand):
                 ):
                     held_urls.add(url)
                     continue
-            copies.setdefault(url, []).append(ArchiveOriginal(pk, digest, path, chars, private_since))
+            if main_version is not None:
+                superseded[pk] = (url, main_version)
+            else:
+                copies.setdefault(url, []).append(ArchiveOriginal(pk, digest, path, chars, private_since))
 
+        if superseded:
+            verified_links = dict(
+                Opinion.objects.filter(
+                    pk__in=superseded,
+                    cluster_id=F("main_version__cluster_id"),
+                    main_version__main_version_id__isnull=True,
+                ).values_list("pk", "main_version_id")
+            )
+            for pk, (url, target) in superseded.items():
+                # A different publisher locator or an unqualified current
+                # row cannot make an ambiguous archive checkpoint complete.
+                if verified_links.get(pk) != target or not any(
+                    entry.pk == target and entry.text_chars for entry in copies.get(url, ())
+                ):
+                    held_urls.add(url)
         checkpoint = {}
         for url, entries in copies.items():
             if url in held_urls:
