@@ -82,6 +82,8 @@ DELAWARE_CCLD = re.compile(
 
 
 MICHIGAN_CATALOGUE = "juriscraper.opinions.united_states.state.michigan_business_catalogue"
+LEHIGH_SOURCE = "juriscraper.opinions.united_states.state.pactcompllehigh"
+LEHIGH_ORIGINAL = re.compile(r"https://www[.]lccpa[.]org/opinions/PDFs/OPS[0-9]{2}/LCCPA_OP_[0-9]+[.]pdf")
 
 
 CA9_SOURCES = frozenset(
@@ -196,40 +198,38 @@ def ca9_edition_receipts():
         raise InvalidDocumentError("Could not verify Ninth Circuit edition receipts") from exc
 
 
-@cache
-def michigan_edition_receipts():
+def read_distinct_order_groups(path, source, accepts_court, accepts_url):
     """Bind operator-reviewed distinct orders to their court, docket, day and bytes."""
-    path = os.environ.get("LITIGUS_NATIVE_MICHIGAN_EDITION_RECEIPTS")
     if not path:
         return {}
     by_url = {}
     try:
         packet = read_edition_receipt(path)
         if packet.get("schema_version") != 1 or not isinstance(packet.get("groups"), list):
-            raise ValueError("Unrecognized Michigan edition receipt format")
+            raise ValueError("Unrecognized edition receipt format")
         for group in packet["groups"]:
             court, docket = group["court_id"], group["docket"]
             filed = date.fromisoformat(group["date_filed"])
             originals = group["originals"]
             if (
-                not re.fullmatch(r"micirct(?:[1-9]|[1-5][0-9])", court)
+                not accepts_court(court)
                 or not isinstance(docket, str) or not docket.strip()
                 or not isinstance(originals, list) or not 2 <= len(originals) <= 8
             ):
-                raise ValueError("Invalid Michigan edition group")
+                raise ValueError("Invalid edition group")
             identities = {}
             subjects, hashes, digests = set(), set(), set()
             for original in originals:
                 url, digest, checksum = (original[key] for key in ("url", "sha1", "sha256"))
                 subject = " ".join(original["subject"].casefold().split())
                 if (
-                    not url.startswith("https://www.courts.michigan.gov/")
+                    not accepts_url(url)
                     or not re.fullmatch(r"[0-9a-f]{40}", digest)
                     or not re.fullmatch(r"[0-9a-f]{64}", checksum)
                     or not subject or subject in subjects or checksum in hashes or digest in digests
                     or url in identities or url in by_url
                 ):
-                    raise ValueError("Conflicting Michigan edition identities")
+                    raise ValueError("Conflicting edition identities")
                 subjects.add(subject)
                 hashes.add(checksum)
                 digests.add(digest)
@@ -237,8 +237,27 @@ def michigan_edition_receipts():
             by_url.update({url: (court, docket, filed, identities) for url in identities})
         return by_url
     except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
-        raise InvalidDocumentError("Could not verify Michigan edition receipts") from exc
+        raise InvalidDocumentError(f"Could not verify {source} edition receipts") from exc
 
+
+@cache
+def michigan_edition_receipts():
+    return read_distinct_order_groups(
+        os.environ.get("LITIGUS_NATIVE_MICHIGAN_EDITION_RECEIPTS"),
+        "Michigan",
+        re.compile(r"micirct(?:[1-9]|[1-5][0-9])").fullmatch,
+        lambda url: url.startswith("https://www.courts.michigan.gov/"),
+    )
+
+
+@cache
+def lehigh_edition_receipts():
+    return read_distinct_order_groups(
+        os.environ.get("LITIGUS_NATIVE_LEHIGH_EDITION_RECEIPTS"),
+        "Lehigh",
+        lambda court: court == "pactcompllehigh",
+        LEHIGH_ORIGINAL.fullmatch,
+    )
 
 async def ca9_matches_edition_receipt(item, content, companion_urls):
     if item["precedential_statuses"] != "Published":
@@ -1363,14 +1382,16 @@ class Command(ScraperCommand):
         return found
 
     @staticmethod
-    def match_michigan_same_day(site, item, court, siblings):
-        if (
-            type(site).__module__ != MICHIGAN_CATALOGUE
-            or site.court_id.rsplit(".", 1)[-1] != f"{court.pk}_business_catalogue"
-        ):
+    def match_reviewed_same_day(site, item, court, siblings):
+        source = type(site).__module__
+        if source == MICHIGAN_CATALOGUE and site.court_id.rsplit(".", 1)[-1] == f"{court.pk}_business_catalogue":
+            receipts = michigan_edition_receipts()
+        elif source == site.court_id == LEHIGH_SOURCE and court.pk == "pactcompllehigh":
+            receipts = lehigh_edition_receipts()
+        else:
             return False
         url = item.get("download_urls")
-        receipt = michigan_edition_receipts().get(url)
+        receipt = receipts.get(url)
         if not receipt:
             return False
         expected_court, docket, filed, originals = receipt
@@ -1425,7 +1446,7 @@ class Command(ScraperCommand):
             if len(families) != 1 or official != families[0].docket_number:
                 raise InvalidDocumentError("Publisher docket family needs identity review")
             siblings = OpinionCluster.objects.filter(docket=families[0], date_filed=item["case_dates"])
-            if siblings.exists() and not Command.match_michigan_same_day(site, item, court, siblings):
+            if siblings.exists() and not Command.match_reviewed_same_day(site, item, court, siblings):
                 raise InvalidDocumentError("Publisher docket has an unverified same-day edition")
             return families[0]
         if len(families) > 1:
