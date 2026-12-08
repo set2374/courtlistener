@@ -337,6 +337,7 @@ class ArchiveOriginal(NamedTuple):
     digest: str
     path: str
     text_chars: int | None
+    index_private_since: date | None = None
 
 DELAYED_RETRY_SECONDS = 60
 PUERTO_RICO_LEDGER = "juriscraper.opinions.united_states.territories.prapp"
@@ -1223,10 +1224,17 @@ class Command(ScraperCommand):
             stored_url, stored_court, docket, filed, pk, digest, path, chars, *flags = row
             url = lookup_urls[stored_url]
             official, official_date = expected[url]
+            # Existing Delaware public opinions can carry the Library's index
+            # privacy marker. Checking their stored bytes must preserve it.
+            private_since = flags[1] if (
+                court_id == "delsuperct" and docket == official
+                and flags[0] is True and flags[1] is not None
+                and flags[2:] == [False, None, None] and chars
+            ) else None
             if (
                 stored_court != court_id or filed != official_date
                 or not re.fullmatch(r"[0-9a-f]{40}", digest or "")
-                or not path or flags != [False, None, False, None, None]
+                or not path or (private_since is None and flags != [False, None, False, None, None])
             ):
                 held_urls.add(url)
                 continue
@@ -1247,13 +1255,16 @@ class Command(ScraperCommand):
                 ):
                     held_urls.add(url)
                     continue
-            copies.setdefault(url, []).append(ArchiveOriginal(pk, digest, path, chars))
+            copies.setdefault(url, []).append(ArchiveOriginal(pk, digest, path, chars, private_since))
 
         checkpoint = {}
         for url, entries in copies.items():
             if url in held_urls:
                 continue
-            if len({entry.digest for entry in entries}) != 1:
+            if (
+                len({entry.digest for entry in entries}) != 1
+                or len({entry.index_private_since is not None for entry in entries}) != 1
+            ):
                 held_urls.add(url)
                 continue
             existing = [entry for entry in entries if default_storage.exists(entry.path)]
@@ -1282,7 +1293,11 @@ class Command(ScraperCommand):
         paths = {entry.path for entry in originals}
         for path in paths:
             normalized = Path(path)
-            expected = {entry.pk for entry in originals if entry.path == path}
+            expected = {
+                (entry.pk, digest, entry.index_private_since is not None,
+                 entry.index_private_since, False, None, None)
+                for entry in originals if entry.path == path
+            }
             references = Opinion.objects.filter(local_path=path).values_list(
                 "pk", "sha1", "cluster__blocked", "cluster__date_blocked",
                 "cluster__docket__blocked", "cluster__docket__date_blocked",
@@ -1291,9 +1306,7 @@ class Command(ScraperCommand):
             if (
                 normalized.is_absolute() or ".." in normalized.parts
                 or not re.fullmatch(r"pdf/\d{4}/\d{2}/\d{2}/[^/]+[.]pdf", path, re.I)
-                or set(references) != {
-                    (pk, digest, False, None, False, None, None) for pk in expected
-                }
+                or set(references) != expected
             ):
                 raise InvalidDocumentError("Stored original path needs identity review")
         for path in sorted(paths):

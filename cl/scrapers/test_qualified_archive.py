@@ -322,7 +322,7 @@ class OriginalRestorationTest(TestCase):
     def test_missing_public_original_is_separate_from_privacy_hold(self):
         copies = [
             stored(path=self.path),
-            stored(NEXT, pk=61, path=self.path, flags=(True, FILED, False, None, None)),
+            stored(NEXT, pk=61, path=self.path, flags=(True, None, False, None, None)),
         ]
         held = set()
         missing = {}
@@ -337,6 +337,26 @@ class OriginalRestorationTest(TestCase):
         self.assertEqual(ready, {})
         self.assertEqual(held, {NEXT})
         self.assertEqual(missing, {URL: [scraper.ArchiveOriginal(60, DIGEST, self.path, 100)]})
+
+    def test_exact_delaware_index_private_originals_keep_their_policy(self):
+        flags = (True, FILED, False, None, None)
+        copies = [stored(path=self.path, flags=flags), stored(NEXT, pk=61, path="held.pdf",
+                  flags=(True, FILED, True, None, None))]
+        original = scraper.ArchiveOriginal(60, DIGEST, self.path, 100, FILED)
+        for exists in (False, True):
+            held = set()
+            missing = {}
+            storage = Mock(exists=Mock(return_value=exists), open=Mock(return_value=BytesIO(PDF)))
+            with (
+                patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=queryset(copies)))),
+                patch.object(scraper, "default_storage", storage),
+            ):
+                ready = scraper.Command.published_original_checkpoint(
+                    Roster((item(), item(NEXT))), COURT, held_urls=held, missing_originals=missing,
+                )
+            self.assertEqual(held, {NEXT})
+            self.assertEqual(missing, {} if exists else {URL: [original]})
+            self.assertEqual(ready, {URL: (60, DIGEST, 100)} if exists else {})
 
     def test_restore_keeps_the_exact_path_when_bytes_and_all_references_match(self):
         original = scraper.ArchiveOriginal(60, DIGEST, self.path, 100)
@@ -370,6 +390,29 @@ class OriginalRestorationTest(TestCase):
             with self.assertRaisesRegex(InvalidDocumentError, "identity review"):
                 scraper.Command.restore_archive_original([original], PDF)
             storage.save.assert_not_called()
+
+    def test_restore_requires_unchanged_index_privacy_and_single_file_binding(self):
+        original = scraper.ArchiveOriginal(60, DIGEST, self.path, 100, FILED)
+        reference = (60, DIGEST, True, FILED, False, None, None)
+        metadata = Mock()
+        storage = Mock(exists=Mock(return_value=False), save=Mock(return_value=self.path),
+                       open=Mock(return_value=BytesIO(PDF)))
+        with (
+            patch.object(scraper, "default_storage", storage),
+            patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=metadata))),
+        ):
+            for references in (
+                [(60, DIGEST, False, None, False, None, None)],
+                [(60, DIGEST, True, None, False, None, None)],
+                [reference, (61, DIGEST, True, FILED, False, None, None)],
+            ):
+                metadata.values_list.return_value = references
+                with self.assertRaisesRegex(InvalidDocumentError, "identity review"):
+                    scraper.Command.restore_archive_original([original], PDF)
+            storage.save.assert_not_called()
+            metadata.values_list.return_value = [reference]
+            self.assertEqual(scraper.Command.restore_archive_original([original], PDF), original)
+            storage.save.assert_called_once()
 
 
 class QualifiedArchiveFileTest(TestCase):
