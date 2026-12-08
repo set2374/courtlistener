@@ -126,12 +126,36 @@ def disposition(filing, *, lock=False):
     ).order_by("id")
     if lock:
         dockets = dockets.select_for_update()
-    family = list(dockets[:2])
+    family = list(dockets[:3])
     if any(docket.blocked is not False or docket.date_blocked is not None for docket in family):
         return None, None, "policy_held"
     if len(family) > 1:
-        return None, None, "ambiguous_docket"
-    docket = family[0] if family else None
+        # Reconcile an existing signed order only. A duplicate docket family
+        # cannot authorize a new opinion or requeue unfinished extraction.
+        if len(family) != 2 or len(matches) != 1:
+            return None, None, "ambiguous_docket"
+        exact = matches[0]
+        if (
+            exact.cluster.docket_id not in {alias.pk for alias in family}
+            or any(
+                alias.docket_number != filing.docket
+                or alias.docket_number_raw not in ("", filing.docket, None)
+                for alias in family
+            )
+            or exact.cluster.date_filed != filing.date_filed
+            or exact.sha1 != filing.sha1
+            or exact.download_url != filing.source
+            or exact.main_version_id is not None
+            or not exact.local_path
+            or not exact.plain_text.strip()
+            or OpinionCluster.objects.filter(
+                docket__in=family, date_filed=filing.date_filed
+            ).exclude(pk=exact.cluster_id).exists()
+        ):
+            return None, None, "ambiguous_docket"
+        docket = exact.cluster.docket
+    else:
+        docket = family[0] if family else None
     if docket and (docket.docket_number != filing.docket
                    or docket.docket_number_raw not in ("", filing.docket, None)):
         return None, None, "docket_identity_conflict"
