@@ -32,6 +32,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         docx2txt \
         ghostscript \
         libwpd-tools \
+        unrtf \
         `# Audio extraction/manipulation tools` \
         ffmpeg \
         libmagic1 \

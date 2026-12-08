@@ -3,5 +3,10 @@ FROM freelawproject/doctor@sha256:186d3b9e389848f0dd868ed3653122f48d0f40417e5605
 ARG LITIGUS_DOCTOR_SOURCE_REVISION
 LABEL org.opencontainers.image.revision=$LITIGUS_DOCTOR_SOURCE_REVISION
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends unrtf=0.21.10-clean-1 \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY doctor/tasks.py /code/doctor/tasks.py
+COPY doctor/views.py /code/doctor/views.py
 COPY LICENSE /usr/share/doc/litigus-document-service/LICENSE

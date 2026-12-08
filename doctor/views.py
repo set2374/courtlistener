@@ -55,6 +55,7 @@ from doctor.tasks import (
     extract_from_docx,
     extract_from_html,
     extract_from_pdf,
+    extract_from_rtf,
     extract_from_txt,
     extract_from_wpd,
     extract_recap_pdf,
@@ -296,6 +297,8 @@ async def extract_doc_content(request) -> JsonResponse | HttpResponse:
             content, err, returncode = await extract_from_doc(fp)
         elif extension == "docx":
             content, err, returncode = await extract_from_docx(fp)
+        elif extension.lower() == "rtf":
+            content, err, returncode = await extract_from_rtf(fp)
         elif extension == "html":
             content, err, returncode = extract_from_html(fp)
         elif extension == "txt":

@@ -243,6 +243,45 @@ class ExtractionTests(unittest.TestCase):
             msg="Failed to extract by OCR",
         )
 
+    def test_rtf_format_preserves_unicode_and_layout(self):
+        raw = (
+            rb"{\rtf1\ansi\ansicpg1252\uc1"
+            rb"{\info{\author Private file metadata}}"
+            rb" Caf\u233? \u167? \{Court\} \u8217?\par de{\b n}ied.\par"
+            rb"{\trowd\cellx1700\cellx3400\intbl First\cell Second\cell\row}"
+            rb"\pard\par}"
+        )
+        response = Client().post(
+            reverse("convert-doc-to-text"),
+            {"file": SimpleUploadedFile("decision.RTF", raw)},
+        )
+        self.assertEqual(200, response.status_code)
+        document = response.json()
+        self.assertEqual(document["err"], "")
+        self.assertIn("Café § {Court} ’", document["content"])
+        self.assertRegex(document["content"], r"First\s+Second")
+        self.assertIn("denied.", document["content"])
+        self.assertNotIn("Private file metadata", document["content"])
+        self.assertFalse(document["extracted_by_ocr"])
+        self.assertIsNone(document["page_count"])
+
+    def test_incomplete_rtf_does_not_return_partial_text(self):
+        raw = rb"{\rtf1\ansi A decision with a missing final group delimiter."
+        response = Client().post(
+            reverse("convert-doc-to-text"),
+            {"file": SimpleUploadedFile("decision.rtf", raw)},
+        )
+        self.assertEqual(200, response.status_code)
+        document = response.json()
+        self.assertEqual(document["content"], "")
+        self.assertEqual(document["err"], "Invalid or incomplete RTF document.")
+
+    def test_rtf_group_ignores_braces_in_binary_data(self):
+        complete = b"{\\rtf1{\\pict\\bin4 {}\\\x00}Legible.}"
+        self.assertTrue(tasks.has_complete_rtf_group(complete))
+        incomplete = b"{\\rtf1{\\pict\\bin5 {}\\\x00}"
+        self.assertFalse(tasks.has_complete_rtf_group(incomplete))
+
     def test_wpd_format(self):
         files = make_file(filename="word-perfect.wpd")
         data = {"ocr_available": False}

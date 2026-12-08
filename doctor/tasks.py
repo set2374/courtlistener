@@ -22,6 +22,8 @@ import xray
 from django.conf import settings
 from eyed3 import id3
 from httpx import AsyncClient
+from lxml.etree import ParserError
+from lxml.html import document_fromstring
 from lxml.html.clean import Cleaner
 from PIL.Image import Image
 from pypdf import PdfReader
@@ -483,6 +485,74 @@ async def extract_from_docx(path) -> tuple[str, bytes, int]:
     )
     content, err = await process.communicate()
     return content.decode("utf-8"), err, process.returncode
+
+
+RTF_HEADER = re.compile(rb"\{\\rtf\d+(?=[\\{}\s])")
+RTF_GROUP_TOKEN = re.compile(rb"\\(?:bin(-?\d+) ?|[A-Za-z]+-?\d* ?|[\s\S])|[{}]")
+
+
+def has_complete_rtf_group(content: bytes) -> bool:
+    """Check the outer RTF group because UnRTF accepts incomplete input."""
+    content = content.lstrip()
+    if not RTF_HEADER.match(content):
+        return False
+    depth = 0
+    position = 0
+    while token := RTF_GROUP_TOKEN.search(content, position):
+        position = token.end()
+        binary_size = token.group(1)
+        if binary_size is not None:
+            try:
+                size = int(binary_size)
+            except ValueError:
+                return False
+            if size < 0 or size > len(content) - position:
+                return False
+            position += size
+            continue
+        if token.group() == b"{":
+            depth += 1
+        elif token.group() == b"}":
+            depth -= 1
+            if depth == 0:
+                return not content[position:].strip(b" \t\r\n\x00")
+    return False
+
+
+async def extract_from_rtf(path: str) -> tuple[str, str, int]:
+    """Extract decoded RTF text without ingesting metadata or embedded images."""
+    with open(path, "rb") as original:
+        if not has_complete_rtf_group(original.read()):
+            return "", "Invalid or incomplete RTF document.", 1
+
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            ("unrtf", "--nopict", "--quiet", "--html", path),
+            capture_output=True,
+            check=False,
+            timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "", "RTF conversion could not finish.", 1
+    if result.returncode or not result.stdout:
+        return "", "RTF conversion failed.", 1
+
+    try:
+        body = document_fromstring(result.stdout).find("body")
+    except ParserError:
+        body = None
+    if body is None:
+        return "", "RTF conversion produced no readable body.", 1
+
+    # Preserve block boundaries without splitting words with inline styling.
+    for element in body.iter("br", "p", "td", "tr", "div", "li"):
+        if not (element.tail or "").startswith("\n"):
+            element.tail = "\n" + (element.tail or "")
+    text = body.text_content().strip()
+    if not text:
+        return "", "RTF conversion produced no text.", 1
+    return text, "", 0
 
 
 def extract_from_html(path: str) -> tuple[str, str, int]:
