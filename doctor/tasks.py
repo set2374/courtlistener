@@ -522,13 +522,15 @@ def has_complete_rtf_group(content: bytes) -> bool:
 async def extract_from_rtf(path: str) -> tuple[str, str, int]:
     """Extract decoded RTF text without ingesting metadata or embedded images."""
     with open(path, "rb") as original:
-        if not has_complete_rtf_group(original.read()):
-            return "", "Invalid or incomplete RTF document.", 1
+        content = original.read()
+    if not has_complete_rtf_group(content):
+        return "", "Invalid or incomplete RTF document.", 1
 
     try:
         result = await asyncio.to_thread(
             subprocess.run,
-            ("unrtf", "--nopict", "--quiet", "--html", path),
+            ("unrtf", "--nopict", "--quiet", "--html"),
+            input=content,
             capture_output=True,
             check=False,
             timeout=20,

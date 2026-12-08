@@ -32,7 +32,6 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         docx2txt \
         ghostscript \
         libwpd-tools \
-        unrtf \
         `# Audio extraction/manipulation tools` \
         ffmpeg \
         libmagic1 \
@@ -42,6 +41,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         libffi-dev \
         libxml2-dev \
         libxslt-dev
+
+ADD --checksum=sha256:81bc756db4f6f9af8d722deb6515ff6edadc8f220d3163fcc8d1870ea7b45c4d \
+    https://deb.debian.org/debian/pool/main/u/unrtf/unrtf_0.21.13-1_amd64.deb /tmp/unrtf.deb
+RUN dpkg --install /tmp/unrtf.deb && rm /tmp/unrtf.deb
 
 # set environment variables
 ENV PYTHONDONTWRITEBYTECODE=1 \

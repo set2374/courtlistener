@@ -247,7 +247,8 @@ class ExtractionTests(unittest.TestCase):
         raw = (
             rb"{\rtf1\ansi\ansicpg1252\uc1"
             rb"{\info{\author Private file metadata}}"
-            rb" Caf\u233? \u167? \{Court\} \u8217?\par de{\b n}ied.\par"
+            rb" Caf\u233? \u167? \{Court\} \u8217?\par de{\b n}ied."
+            rb"{\footnote Citation in the footnote.}\par"
             rb"{\trowd\cellx1700\cellx3400\intbl First\cell Second\cell\row}"
             rb"\pard\par}"
         )
@@ -261,6 +262,7 @@ class ExtractionTests(unittest.TestCase):
         self.assertIn("Café § {Court} ’", document["content"])
         self.assertRegex(document["content"], r"First\s+Second")
         self.assertIn("denied.", document["content"])
+        self.assertIn("Citation in the footnote.", document["content"])
         self.assertNotIn("Private file metadata", document["content"])
         self.assertFalse(document["extracted_by_ocr"])
         self.assertIsNone(document["page_count"])
