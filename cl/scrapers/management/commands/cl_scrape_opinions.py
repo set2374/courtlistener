@@ -656,6 +656,13 @@ class Command(ScraperCommand):
             court_matches = find_court_by_id(court_id)
             if not court_matches:
                 unmatched_courts.append(court_id)
+            scraper_identity = {
+                "url": getattr(site, "url", None),
+                "base_url": getattr(site, "base_url", None),
+                "status": getattr(site, "status", None),
+            }
+            if (publication_scope := getattr(site, "publication_scope", None)) is not None:
+                scraper_identity["publication_scope"] = publication_scope
             sources.append(
                 {
                     "source_id": source_id,
@@ -679,11 +686,7 @@ class Command(ScraperCommand):
                             else None
                         ),
                     },
-                    "scraper": {
-                        "url": getattr(site, "url", None),
-                        "base_url": getattr(site, "base_url", None),
-                        "status": getattr(site, "status", None),
-                    },
+                    "scraper": scraper_identity,
                     "courts_db_matches": [
                         {
                             key: match.get(key)
