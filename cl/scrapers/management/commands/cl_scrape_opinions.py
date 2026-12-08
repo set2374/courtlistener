@@ -38,6 +38,7 @@ from cl.lib.decorators import retry
 from cl.lib.microservice_utils import microservice
 from cl.lib.string_utils import trunc
 from cl.people_db.lookup_utils import lookup_judges_by_messy_str
+from cl.scrapers import ca4_editions
 from cl.scrapers.DupChecker import DupChecker
 from cl.scrapers.exceptions import (
     ConsecutiveDuplicatesError,
@@ -84,6 +85,7 @@ DELAWARE_CCLD = re.compile(
 MICHIGAN_CATALOGUE = "juriscraper.opinions.united_states.state.michigan_business_catalogue"
 LEHIGH_SOURCE = "juriscraper.opinions.united_states.state.pactcompllehigh"
 LEHIGH_ORIGINAL = re.compile(r"https://www[.]lccpa[.]org/opinions/PDFs/OPS[0-9]{2}/LCCPA_OP_[0-9]+[.]pdf")
+CA4_SOURCE = "juriscraper.opinions.united_states.federal_appellate.ca4"
 
 
 CA9_SOURCES = frozenset(
@@ -659,6 +661,10 @@ class Command(ScraperCommand):
             site = mod.Site()
             court_id = site.court_id.split(".")[-1].split("_")[0]
             court = Court.objects.get(id=court_id)
+            if module_string == CA4_SOURCE and hasattr(mod, "OfficialRecentSite"):
+                distributor_url = site.url
+                site = mod.OfficialRecentSite()
+                site.distributor_url = distributor_url
             yield module_string, court, True, site
             if module_string == MICHIGAN_CATALOGUE:
                 for circuit in site.catalogue_circuits:
@@ -682,6 +688,8 @@ class Command(ScraperCommand):
             }
             if (publication_scope := getattr(site, "publication_scope", None)) is not None:
                 scraper_identity["publication_scope"] = publication_scope
+            if (distributor_url := getattr(site, "distributor_url", None)) is not None:
+                scraper_identity["distributor_url"] = distributor_url
             sources.append(
                 {
                     "source_id": source_id,
@@ -1586,6 +1594,15 @@ class Command(ScraperCommand):
                 )
                 raise SingleDuplicateError(logger=logger)
 
+            if (
+                getattr(site, "verify_ca4_editions", False)
+                and await ca4_editions.already_indexed(metadata, content, sha1_hash)
+            ):
+                logger.info(
+                    "Fourth Circuit mirror already held: %s", metadata["download_urls"]
+                )
+                raise SingleDuplicateError(logger=logger)
+
             # Duplicates will raise errors
             try:
                 await sync_to_async(dup_checker.press_on)(
@@ -1629,6 +1646,8 @@ class Command(ScraperCommand):
         opinions_content = await self.get_opinions_content(
             item, site, court, dup_checker, next_case_date
         )
+        if getattr(site, "verify_ca4_editions", False):
+            resolved_docket = await ca4_editions.resolve_public_docket(item)
 
         child_court = await sync_to_async(get_child_court)(
             item.get("child_courts", ""), court.id
@@ -1645,6 +1664,7 @@ class Command(ScraperCommand):
             resolved_docket=resolved_docket,
             qualified_archive_storage=(
                 site.court_id in CA9_SOURCES
+                or getattr(site, "verify_ca4_editions", False)
                 or callable(getattr(site, "qualify_publisher_original", None))
             ),
         )
@@ -1697,6 +1717,9 @@ class Command(ScraperCommand):
             if mod.__name__ == MICHIGAN_CATALOGUE:
                 await self.scrape_michigan_catalogue(mod, options["full_crawl"])
                 return
+            if mod.__name__ == CA4_SOURCE and hasattr(mod, "OfficialRecentSite"):
+                await self.scrape_fourth_circuit(mod)
+                return
             site = await mod.Site(save_response_fn=save_response).parse()
         except httpx.HTTPStatusError as exc:
             if 500 <= exc.response.status_code < 600:
@@ -1708,6 +1731,26 @@ class Command(ScraperCommand):
             raise CommandError(
                 f"{site.court_id}: {held_originals} publisher row(s) "
                 "held without a verified original"
+            )
+
+    async def scrape_fourth_circuit(self, mod):
+        """Prefer court releases and also reconcile the bounded GovInfo roster."""
+        incomplete = []
+        for factory in (mod.OfficialRecentSite, mod.Site):
+            async with factory(save_response_fn=save_response) as source:
+                source.verify_ca4_editions = True
+                await source.parse()
+                try:
+                    await self.scrape_court(source, full_crawl=True)
+                except CommandError as exc:
+                    logger.warning(
+                        "Fourth Circuit publication review for %s: %s", source.url, exc
+                    )
+                    incomplete.append(source.url)
+        if incomplete:
+            raise CommandError(
+                "Fourth Circuit publication review incomplete for "
+                + ", ".join(incomplete)
             )
 
     async def scrape_michigan_catalogue(self, mod, full_crawl: bool):
