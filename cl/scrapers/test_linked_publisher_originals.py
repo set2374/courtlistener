@@ -27,7 +27,35 @@ def stored(*, url=URL, filed=LISTED, blocked=True, blocked_day=LISTED, status="U
             blocked, blocked_day, False, None, None, status, ClusterSources.COURT_WEBSITE)
 
 
+class ReviewedRegister(list):
+    def publisher_checkpoint_sha256(self, url):
+        return scraper.sha256(ORIGINAL) if url == URL else None
+
+
 class LinkedPublisherOriginalsTests(SimpleTestCase):
+    def test_reviewed_checkpoint_uses_the_reviewed_sha256(self):
+        query = Mock()
+        query.annotate.return_value = query
+        query.values_list.return_value = query
+        for digest_matches in (True, False):
+            with self.subTest(digest_matches=digest_matches):
+                query.iterator.return_value = iter([stored()])
+                holds = set()
+                with (
+                    patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=query))),
+                    patch.object(
+                        scraper.Command, "stored_archive_digest_matches", return_value=digest_matches,
+                    ) as digest_check,
+                ):
+                    result = scraper.Command.published_original_checkpoint(
+                        ReviewedRegister([listed()]), COURT, linked_archive=True, held_urls=holds,
+                    )
+                digest_check.assert_called_once_with(
+                    "original.pdf", DIGEST, limit=25_000_000, sha256_digest=scraper.sha256(ORIGINAL),
+                )
+                self.assertEqual(set(result), {URL} if digest_matches else set())
+                self.assertEqual(holds, set() if digest_matches else {URL})
+
     def checkpoint(self, rows):
         query = Mock()
         query.annotate.return_value = query

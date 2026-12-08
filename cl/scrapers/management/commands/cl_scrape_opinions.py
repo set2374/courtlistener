@@ -1173,6 +1173,7 @@ class Command(ScraperCommand):
         checkpoint = {}
         public_files = {}
         publisher_matches = getattr(site, "publisher_checkpoint_matches", None)
+        publisher_sha256 = getattr(site, "publisher_checkpoint_sha256", None)
         for row in matches.iterator(chunk_size=500):
             (
                 stored_url, court_id, docket, filed, pk, digest, path, chars,
@@ -1191,7 +1192,10 @@ class Command(ScraperCommand):
                     or cluster_blocked is not (cluster_date is not None)
                     or docket_blocked is not False or docket_date is not None
                     or main_version is not None
-                    or not Command.stored_archive_digest_matches(path, digest, limit=25_000_000)
+                    or not Command.stored_archive_digest_matches(
+                        path, digest, limit=25_000_000,
+                        sha256_digest=publisher_sha256(url) if publisher_sha256 is not None else None,
+                    )
                 ):
                     checkpoint.pop(url, None)
                     held_urls.add(url)
