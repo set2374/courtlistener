@@ -1184,6 +1184,7 @@ class Command(ScraperCommand):
         public_files = {}
         publisher_matches = getattr(site, "publisher_checkpoint_matches", None)
         publisher_sha256 = getattr(site, "publisher_checkpoint_sha256", None)
+        max_listing_lag = getattr(site, "publisher_checkpoint_listing_lag_days", 3)
         for row in matches.iterator(chunk_size=500):
             (
                 stored_url, court_id, docket, filed, pk, digest, path, chars,
@@ -1195,7 +1196,7 @@ class Command(ScraperCommand):
                 _, listed_date = expected[url]
                 if (
                     url in held_urls or url in checkpoint or court_id != court.pk
-                    or not docket or not filed or not 0 <= (listed_date - filed).days <= 3
+                    or not docket or not filed or not 0 <= (listed_date - filed).days <= max_listing_lag
                     or (publisher_matches is not None and not publisher_matches(url, docket, filed))
                     or len(digest) != 40 or not path
                     or tuple(linked_identity) != ("Unpublished", ClusterSources.COURT_WEBSITE)

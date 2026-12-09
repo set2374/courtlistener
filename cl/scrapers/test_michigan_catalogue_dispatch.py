@@ -115,7 +115,7 @@ class MichiganCatalogueDispatchTests(SimpleTestCase):
         self.assertTrue(any(f"Enabled scraper module failed: {michigan.Site.circuit_source_id(3)}" in line for line in logs))
         self.assertFalse(any(michigan.Site.circuit_source_id(6) in line for line in logs))
 
-    async def test_native_checkpoint_holds_a_wrong_docket_or_nearby_day(self):
+    async def test_native_checkpoint_holds_a_wrong_docket_or_unsupported_day(self):
         row = listing(3, 1)
         url, day = row["url"], row["catalogue_date"]
         court = SimpleNamespace(pk="micirct3")
@@ -123,7 +123,10 @@ class MichiganCatalogueDispatchTests(SimpleTestCase):
         cases = (
             ("2026-000001-CB", day, True),
             ("2026-000011-CB", day, False),
-            ("2026-000001-CB", day - timedelta(days=1), False),
+            ("2026-000001-CB", day - timedelta(days=5), True),
+            ("2026-000001-CB", day - timedelta(days=7), True),
+            ("2026-000001-CB", day - timedelta(days=8), False),
+            ("2026-000001-CB", day + timedelta(days=1), False),
         )
         async with michigan.Site() as site:
             await site.bind_circuit(3, [row])
