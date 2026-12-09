@@ -71,6 +71,21 @@ class FourthCircuitEditionTests(IsolatedAsyncioTestCase):
         self.assertTrue(await self.decide(ITEM, COURT_TEXT, [existing_gov]))
         self.assertTrue(await self.decide(incoming_gov, GOV_TEXT, [existing_court]))
 
+    async def test_matches_sibling_govinfo_only_with_a_caption_bound_searchable_witness(self):
+        sibling_url = GOVINFO.replace("25-00006", "25-00005")
+        sibling_text = GOV_TEXT.replace("25-6 Doc: 19", "25-5 Doc: 51")
+        incoming_gov = dict(ITEM, download_urls=sibling_url)
+        visible = (GOVINFO, GOV_TEXT, "Published", False, None, False, None)
+        self.assertTrue(await self.decide(incoming_gov, sibling_text, [visible]))
+
+        for witness in (
+            (GOVINFO, GOV_TEXT.replace("affirmed", "vacated"), "Published", False, None, False, None),
+            (GOVINFO, GOV_TEXT, "Published", False, None, True, FILED),
+            (GOVINFO.replace("25-00006", "25-00007"), GOV_TEXT, "Published", False, None, False, None),
+        ):
+            with self.subTest(witness=witness), self.assertRaisesRegex(InvalidDocumentError, "same-day edition"):
+                await self.decide(incoming_gov, sibling_text, [witness])
+
     async def test_admits_fresh_document_and_keeps_native_digest_check(self):
         self.assertFalse(await self.decide(ITEM, COURT_TEXT, []))
         visible = (OFFICIAL, COURT_TEXT, "Published", False, None, False, None)

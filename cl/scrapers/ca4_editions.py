@@ -162,6 +162,15 @@ async def already_indexed(item, content, digest):
             )
         ):
             return True
+        if (
+            govinfo
+            and stored_govinfo
+            and docket_identity(stored_govinfo["docket"]) in dockets
+            and ca4.matches_govinfo_mirrors(
+                text, govinfo["docket"], stored_text, stored_govinfo["docket"], filed
+            )
+        ):
+            return True
     if found_candidate:
         raise InvalidDocumentError("Fourth Circuit same-day edition requires verification")
     return False
