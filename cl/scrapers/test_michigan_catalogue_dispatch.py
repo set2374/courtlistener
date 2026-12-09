@@ -150,6 +150,49 @@ class MichiganCatalogueDispatchTests(SimpleTestCase):
                 self.assertEqual(results, {url: (10, digest, 85)} if accepted else {})
                 self.assertEqual(holds, set() if accepted else {url})
 
+    async def test_checkpoint_rechecks_extra_dockets_against_the_verified_original(self):
+        row = listing(3, 1)
+        url, day = row["url"], row["catalogue_date"]
+        court = SimpleNamespace(pk="micirct3")
+        digest = "a" * 40
+        docket = "2026-000001-CB, 2026-000002-CB"
+        caption = (
+            "STATE OF MICHIGAN\nIN THE CIRCUIT COURT FOR THE COUNTY OF WAYNE\n"
+            "Example v Example\nCase No. 2026-000001-CB\nConsolidated with:\n"
+            "Case No. 2026-000002-CB\nOPINION AND ORDER\n"
+            f"At a session of said Court on {day:%B} {day.day}, {day.year}.\n"
+        )
+        async with michigan.Site() as site:
+            await site.bind_circuit(3, [row])
+            for actual, expected in (
+                (caption, True),
+                (caption.replace("Consolidated with:", "Related proceedings:"), False),
+                (caption.replace("000002-CB", "000009-CB"), False),
+                (caption.replace("OPINION AND ORDER", "PROPOSED ORDER"), False),
+            ):
+                with self.subTest(caption=actual):
+                    rows = Mock()
+                    rows.annotate.return_value = rows
+                    rows.values_list.return_value = rows
+                    rows.iterator.return_value = iter([
+                        (url, court.pk, docket, day, 10, digest, "original.pdf", 85,
+                         False, None, False, None, None, "Unpublished", ClusterSources.COURT_WEBSITE),
+                    ])
+                    text = Mock()
+                    text.values_list.return_value.first.return_value = actual
+                    query = Mock(side_effect=[rows, text])
+                    holds = set()
+                    with (
+                        patch.object(scraper, "Opinion", objects=Mock(filter=query)),
+                        patch.object(scraper.Command, "stored_archive_digest_matches", return_value=True),
+                    ):
+                        result = scraper.Command.published_original_checkpoint(
+                            site, court, linked_archive=True, held_urls=holds,
+                        )
+                    self.assertEqual(result, {url: (10, digest, 85)} if expected else {})
+                    self.assertEqual(holds, set() if expected else {url})
+                    query.assert_called_with(pk=10)
+
     def test_raw_number_is_a_conflict_candidate_without_binding_an_alias(self):
         source = michigan.Site()
         docket = "26-001477-CB"

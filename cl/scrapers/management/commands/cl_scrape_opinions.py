@@ -1183,6 +1183,9 @@ class Command(ScraperCommand):
         checkpoint = {}
         public_files = {}
         publisher_matches = getattr(site, "publisher_checkpoint_matches", None)
+        publisher_matches_consolidated = getattr(
+            site, "publisher_checkpoint_matches_consolidated_source", None
+        )
         publisher_sha256 = getattr(site, "publisher_checkpoint_sha256", None)
         max_listing_lag = getattr(site, "publisher_checkpoint_listing_lag_days", 3)
         for row in matches.iterator(chunk_size=500):
@@ -1197,7 +1200,6 @@ class Command(ScraperCommand):
                 if (
                     url in held_urls or url in checkpoint or court_id != court.pk
                     or not docket or not filed or not 0 <= (listed_date - filed).days <= max_listing_lag
-                    or (publisher_matches is not None and not publisher_matches(url, docket, filed))
                     or len(digest) != 40 or not path
                     or tuple(linked_identity) != ("Unpublished", ClusterSources.COURT_WEBSITE)
                     or cluster_blocked is not (cluster_date is not None)
@@ -1211,6 +1213,20 @@ class Command(ScraperCommand):
                     checkpoint.pop(url, None)
                     held_urls.add(url)
                     continue
+                if publisher_matches is not None and not publisher_matches(url, docket, filed):
+                    # Keep the fast metadata check. A publisher may list only
+                    # the lead docket of a verified consolidated original.
+                    matches_consolidated = (
+                        publisher_matches_consolidated is not None
+                        and "," in docket
+                        and publisher_matches_consolidated(
+                            url, docket, filed,
+                            Opinion.objects.filter(pk=pk).values_list("plain_text", flat=True).first(),
+                        )
+                    )
+                    if not matches_consolidated:
+                        held_urls.add(url)
+                        continue
                 checkpoint[url] = pk, digest, chars
                 continue
             if (
