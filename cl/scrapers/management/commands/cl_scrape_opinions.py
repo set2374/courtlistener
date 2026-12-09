@@ -38,7 +38,7 @@ from cl.lib.decorators import retry
 from cl.lib.microservice_utils import microservice
 from cl.lib.string_utils import trunc
 from cl.people_db.lookup_utils import lookup_judges_by_messy_str
-from cl.scrapers import ca4_editions, ca5_editions
+from cl.scrapers import ca4_editions, ca5_editions, ca7_editions
 from cl.scrapers.DupChecker import DupChecker
 from cl.scrapers.exceptions import (
     ConsecutiveDuplicatesError,
@@ -1640,6 +1640,19 @@ class Command(ScraperCommand):
                         exc_info=True,
                     )
                 raise exc
+
+            if (
+                site.court_id == ca7_editions.SOURCE
+                and isinstance(content, bytes)
+                and await sync_to_async(ca7_editions.already_indexed)(
+                    metadata["download_urls"], content
+                )
+            ):
+                logger.info(
+                    "Seventh Circuit author-role alias already held: %s",
+                    metadata["download_urls"],
+                )
+                raise SingleDuplicateError(logger=logger)
 
             # Not a duplicate, carry on
             logger.info(
