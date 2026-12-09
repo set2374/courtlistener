@@ -38,7 +38,7 @@ from cl.lib.decorators import retry
 from cl.lib.microservice_utils import microservice
 from cl.lib.string_utils import trunc
 from cl.people_db.lookup_utils import lookup_judges_by_messy_str
-from cl.scrapers import ca4_editions
+from cl.scrapers import ca4_editions, ca5_editions
 from cl.scrapers.DupChecker import DupChecker
 from cl.scrapers.exceptions import (
     ConsecutiveDuplicatesError,
@@ -784,6 +784,7 @@ class Command(ScraperCommand):
             full_crawl
             or puerto_rico_ledger
             or site.court_id in CA9_SOURCES
+            or site.court_id == ca5_editions.SOURCE
             or getattr(site, "recheck_all_published_documents", False)
         )
         dup_checker = DupChecker(court, full_crawl=full_crawl)
@@ -1554,6 +1555,8 @@ class Command(ScraperCommand):
             site, "published_original_checkpoint_urls", None
         )
         for metadata, content, sha1_hash in opinions_content:
+            if site.court_id == ca5_editions.SOURCE:
+                await ca5_editions.verify_original(metadata, content, sha1_hash)
             if (
                 site.court_id in {
                     "juriscraper.opinions.united_states.federal_appellate.ca3_p",
