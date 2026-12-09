@@ -1555,6 +1555,20 @@ class Command(ScraperCommand):
         )
         for metadata, content, sha1_hash in opinions_content:
             if (
+                site.court_id in {
+                    "juriscraper.opinions.united_states.federal_appellate.ca3_p",
+                    "juriscraper.opinions.united_states.federal_appellate.ca3_u",
+                }
+                and await Opinion.objects.filter(
+                    download_url=metadata["download_urls"],
+                    cluster__docket__court_id=court.pk,
+                    main_version__isnull=True,
+                ).exclude(sha1=sha1_hash).aexists()
+            ):
+                raise InvalidDocumentError(
+                    "Third Circuit publisher changed the bytes at a current opinion URL"
+                )
+            if (
                 court.pk == "neb"
                 or (
                     court.pk == "nev"
