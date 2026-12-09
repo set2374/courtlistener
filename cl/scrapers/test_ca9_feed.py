@@ -44,6 +44,18 @@ class NinthCircuitFeedTests(SimpleTestCase):
             {ORIGINAL, COMPANION},
         )
 
+    def test_accepts_panel_at_start_of_next_page(self):
+        text = PDF_TEXT.replace("\nBefore:", "\n\fBefore:")
+        self.assertEqual(
+            scraper.ca9_companion_urls(text, PUBLISHED, FILED),
+            {ORIGINAL, COMPANION},
+        )
+
+    def test_rejects_panel_outside_the_caption_page_window(self):
+        text = PDF_TEXT.replace("\nBefore:", "\n" + "\f" * 4 + "Before:")
+        with self.assertRaisesRegex(InvalidDocumentError, "cover panel line"):
+            scraper.ca9_companion_urls(text, PUBLISHED, FILED)
+
     def test_suffixed_order_does_not_infer_an_unsuffixed_companion(self):
         suffixed = ORIGINAL.replace(".pdf", "_02_Order.pdf")
         published = scraper.CA9_DECISION_URL.fullmatch(suffixed)

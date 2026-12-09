@@ -110,7 +110,8 @@ CA9_COUNSEL = re.compile(
 
 def ca9_companion_urls(text, published, filed):
     """Read only the appellate docket column in the official PDF caption."""
-    caption = "\f".join(text[:8500].split("\f")[:4])
+    # A panel line can begin the next PDF page after a consolidated caption.
+    caption = "\n".join(text[:8500].split("\f")[:4])
     heading = " ".join(caption[:1200].split()).upper()
     if not all(
         phrase in heading
