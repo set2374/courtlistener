@@ -26,6 +26,7 @@ from cl.scrapers.management.commands.cl_prepare_govinfo_filings import (
     tenth_circuit_provider_docket,
 )
 from cl.scrapers.management.commands.cl_scrape_opinions import (
+    Command as ScrapeOpinionCommand,
     make_objects,
     save_everything,
 )
@@ -65,6 +66,15 @@ DIRECT_DOCKET_NUMBER = re.compile(
     r"(?P<serial>[0-9]{1,5})(?:-[A-Za-z0-9_-]+)?",
     flags=re.IGNORECASE,
 )
+FLMD_CAPTION_CASE = re.compile(
+    r"(?:^[ \t]*|[ \t]{2,})Case[ \t]+No\.?[ \t]*:?[ \t]*"
+    r"([0-9]+:[0-9]{2}-(?:cv|cr)-[0-9]{1,5}(?:-[A-Za-z0-9_-]+)?)[ \t]*\r?$",
+    flags=re.IGNORECASE | re.MULTILINE,
+)
+FLMD_ORDER_HEADING = re.compile(
+    r"^[ \t]*(?:(?:MEMORANDUM[ \t]+)?OPINION[ \t]+AND[ \t]+)?ORDER\b",
+    flags=re.IGNORECASE | re.MULTILINE,
+)
 
 
 @dataclass(frozen=True)
@@ -83,6 +93,7 @@ class Filing:
     published_transfer_source_url: str | None = None
     published_transfer_pdf_sha256: str | None = None
     published_case_name: str | None = None
+    original_sha256: str | None = None
 
     @property
     def identity(self):
@@ -181,6 +192,7 @@ def load_batch(batch):
         filing = Filing(
             **{**receipt, "date_filed": date.fromisoformat(receipt["date_filed"])},
             existing_opinion_id=existing,
+            original_sha256=digest,
         )
         suffix = f"-{attachment}" if attachment else ""
         path = batch.parent / f"govinfo-{docket}-{document}{suffix}.pdf"
@@ -257,6 +269,50 @@ def matches_flmd_docket(docket, source, filed):
         # A transfer can retain the earlier opening date under a new number.
         return docket.date_filed.year <= assigned_year and docket.date_filed <= filed
     return True
+
+
+def verified_flmd_companion(filing, opinion, docket):
+    """Allow a different public filing only when the Court caption binds both dockets."""
+    source = FLMD_PDF_URL.fullmatch(opinion.download_url or "")
+    if (
+        not source
+        or not filing.original_sha256
+        or opinion.cluster.source != ClusterSources.DIRECT_COURT_INPUT
+        or opinion.main_version_id is not None
+        or opinion.pk < NATIVE_ID_FLOOR
+        or opinion.cluster.date_filed != filing.date_filed
+        or opinion.cluster.blocked is not False
+        or opinion.cluster.date_blocked is not None
+        or opinion.cluster.docket_id == docket.pk
+        or not opinion.local_path.name
+    ):
+        return False
+    companion = opinion.cluster.docket
+    if (
+        companion.court_id != "flmd"
+        or companion.blocked is not False
+        or companion.date_blocked is not None
+        or not re.fullmatch(r"[0-9]+", companion.pacer_case_id or "")
+        or companion.pacer_case_id == docket.pacer_case_id
+        or not matches_flmd_docket(companion, source, filing.date_filed)
+    ):
+        return False
+    text = (opinion.plain_text or "")[:3000]
+    heading = FLMD_ORDER_HEADING.search(text)
+    if heading is None:
+        return False
+    caption = text[:heading.start()]
+    docket_numbers = {docket_identity(number) for number in FLMD_CAPTION_CASE.findall(caption)}
+    expected = {docket_identity(docket.docket_number), docket_identity(companion.docket_number)}
+    return (
+        len(expected) == 2
+        and expected <= docket_numbers
+        and "MIDDLE DISTRICT OF FLORIDA" in caption.upper()
+        and ScrapeOpinionCommand.stored_archive_digest_matches(
+            opinion.local_path.name, filing.sha1, limit=PDF_LIMIT,
+            sha256_digest=filing.original_sha256,
+        )
+    )
 
 
 def wvsd_defendant_dockets(docket, identity, defendant, *, lock):
@@ -381,6 +437,11 @@ def disposition(filing, *, lock=False, known_opinions=()):
             and opinion.cluster.source == ClusterSources.DIRECT_COURT_INPUT
         ):
             official.append(opinion)
+        elif florida and same_bytes and not url_matches and verified_flmd_companion(
+            filing, opinion, docket,
+        ):
+            # A shared decision has its own official filing on each caption docket.
+            continue
         elif url_matches or same_bytes or path_matches or (
             transfer and opinion.download_url == filing.published_pdf_url
         ):

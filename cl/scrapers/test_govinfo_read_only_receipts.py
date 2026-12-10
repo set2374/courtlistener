@@ -44,6 +44,82 @@ class FloridaDocketChronologyTest(TestCase):
                 self.assertFalse(intake.matches_flmd_docket(docket, self.source, filed))
 
 
+class FloridaCompanionFilingTest(TestCase):
+    def setUp(self):
+        self.target = self.docket(22, "2022", "3:26-cv-00222")
+        self.lead = self.docket(11, "1011", "3:26-cv-00111")
+        self.base_url = "https://ecf.flmd.uscourts.gov/cgi-bin/show_public_doc?"
+        self.filing = intake.Filing(
+            docket_id=self.target.pk, court_id="flmd", pacer_case_id="2022",
+            date_filed=date(2026, 11, 10), document_number=8,
+            published_pdf_url=self.base_url + "2026-00222-8-3-cv",
+            sha1="a" * 40, original_sha256="b" * 64,
+        )
+        self.caption = (
+            "UNITED STATES DISTRICT COURT\nMIDDLE DISTRICT OF FLORIDA\n"
+            "Public caption one,     Case No. 3:26-cv-111-JUDGE\n"
+            "Case No.: 3:26-cv-222-JUDGE\nORDER\n"
+        )
+        self.witness = self.opinion(self.lead, self.base_url + "2026-00111-6-3-cv")
+
+    def docket(self, pk, pacer, number):
+        return SimpleNamespace(
+            pk=pk, court_id="flmd", pacer_case_id=pacer,
+            docket_number=number, docket_number_raw=number,
+            date_filed=date(2026, 10, 1), case_name="Public district court case",
+            blocked=False, date_blocked=None,
+        )
+
+    def opinion(self, docket, url):
+        return SimpleNamespace(
+            pk=intake.NATIVE_ID_FLOOR + docket.pk, main_version_id=None,
+            download_url=url, sha1=self.filing.sha1, local_path=Path("exact-original.pdf"),
+            plain_text=self.caption,
+            cluster=SimpleNamespace(
+                docket=docket, docket_id=docket.pk, source=intake.ClusterSources.DIRECT_COURT_INPUT,
+                date_filed=self.filing.date_filed, blocked=False, date_blocked=None,
+            ),
+        )
+
+    def classify(self, holdings, *, valid_archive=True):
+        with (
+            patch.object(intake.Docket.objects, "filter") as dockets,
+            patch.object(intake.Opinion.objects, "select_related") as opinions,
+            patch.object(intake.ScrapeOpinionCommand, "stored_archive_digest_matches", return_value=valid_archive),
+        ):
+            dockets.return_value.select_related.return_value.order_by.return_value = [self.target]
+            opinions.return_value.filter.side_effect = [holdings, []]
+            return intake.disposition(self.filing)
+
+    def test_shared_public_original_is_ready_on_its_independently_identified_docket(self):
+        self.assertEqual(self.classify([self.witness]), (self.target, None, "ready"))
+
+    def test_retry_returns_only_the_exact_requested_filing(self):
+        requested = self.opinion(self.target, self.filing.published_pdf_url)
+        for rows in ([requested, self.witness], [self.witness, requested]):
+            with self.subTest(rows=rows):
+                self.assertEqual(self.classify(rows), (self.target, requested, "official_existing"))
+
+    def test_reference_after_order_heading_cannot_bind_the_companion(self):
+        self.witness.plain_text = self.caption.replace("Case No.: 3:26-cv-222-JUDGE\n", "")
+        self.witness.plain_text += "Case No.: 3:26-cv-222-JUDGE\n"
+        self.assertEqual(self.classify([self.witness])[2], "existing_source_conflict")
+
+    def test_equal_bytes_do_not_excuse_wrong_source_policy_or_archive(self):
+        for target, attribute, value in (
+            (self.witness, "download_url", self.filing.published_pdf_url),
+            (self.witness, "download_url", self.base_url + "2026-00777-6-3-cv"),
+            (self.witness, "main_version_id", 61),
+            (self.witness.cluster, "blocked", True),
+            (self.lead, "date_blocked", date(2026, 11, 10)),
+            (self.lead, "pacer_case_id", self.target.pacer_case_id),
+            (self.lead, "docket_number_raw", "3:26-cv-00777"),
+        ):
+            with self.subTest(attribute=attribute, value=value), patch.object(target, attribute, value):
+                self.assertEqual(self.classify([self.witness])[2], "existing_source_conflict")
+        self.assertEqual(self.classify([self.witness], valid_archive=False)[2], "existing_source_conflict")
+
+
 class WestVirginiaReceiptTest(TestCase):
     url = "https://www.wvsd.uscourts.gov/sites/wvsd/files/opinions/order%20for%20publication.pdf"
     docket_number = "3:19-cv-00710"
