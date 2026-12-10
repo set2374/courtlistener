@@ -1653,7 +1653,7 @@ class Command(ScraperCommand):
                 content = await site.download_content(
                     sub_opinion["download_urls"], media_root=settings.MEDIA_ROOT
                 )
-            except httpx.RemoteProtocolError as error:
+            except (httpx.RemoteProtocolError, httpx.ReadError) as error:
                 if site.court_id != CA10_ARCHIVE_SOURCE:
                     raise
                 raise DisconnectedOpinionDownload from error

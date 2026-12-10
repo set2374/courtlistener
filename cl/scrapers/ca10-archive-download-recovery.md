@@ -9,8 +9,8 @@ Reuse Review:
 Root Cause Review:
 - Symptom: The Dec. 10 native sweep repeatedly walked the dated roster of 26 Tenth Circuit decisions without finishing.
 - Root cause: Placement of transport recovery around the whole source turns a mid-roster original disconnect into a full restart.
-- Evidence: Production scheduler journal shows RemoteProtocolError while awaiting site.download_content via get_opinions_content, then repetition of the same duplicate prefix.
-- Scope: Any original PDF in the dated Tenth Circuit archive can have this transport failure. The class is bounded to a remote protocol disconnect while downloading a PDF. Counterexamples are a listing failure, HTTP 403 or 429, and the same transport failure in another source.
+- Evidence: The scheduler journal shows RemoteProtocolError during site.download_content and repeated checks of the same duplicate prefix. The rate-limited live readback also reproduced ReadError after 12 successful originals.
+- Scope: Any original PDF in the dated Tenth Circuit archive can have this transport failure. The class is bounded to remote protocol and read errors while downloading a PDF. Counterexamples are a listing failure, HTTP 403 or 429, and the same transport failure in another source.
 - Fix strategy: Retry once after processing later rows. An exhausted retry fails source accounting without marking a completed site hash.
 - Regression test: cl/scrapers/test_ca10_archive_downloads.py covers the integration test for a recovered mid-roster disconnect, an exhausted retry with preserved later progress, and explicit HTTP access and rate responses.
 - Blast radius: One source and one transport condition. No URL, date, permissions, dedupe or checkpoint edits. Restore the previous exact command under both writer locks to roll back.

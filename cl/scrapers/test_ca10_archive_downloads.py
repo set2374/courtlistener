@@ -51,14 +51,16 @@ class TenthCircuitArchiveDownloadsTest(SimpleTestCase):
 
     async def test_retries_only_the_disconnected_original_after_later_rows(self):
         pdf = b"%PDF-1.6"
-        site = self.roster([httpx.RemoteProtocolError("disconnected"), pdf, pdf, pdf])
-        stored = []
-        await self.sweep(site, stored)
-        self.assertEqual(stored, ["original-1", "original-2", "original-0"])
-        self.assertEqual(
-            [call.args[0] for call in site.download_content.await_args_list],
-            ["original-0", "original-1", "original-2", "original-0"],
-        )
+        for failure in (httpx.RemoteProtocolError, httpx.ReadError):
+            with self.subTest(failure=failure):
+                site = self.roster([failure("disconnected"), pdf, pdf, pdf])
+                stored = []
+                await self.sweep(site, stored)
+                self.assertEqual(stored, ["original-1", "original-2", "original-0"])
+                self.assertEqual(
+                    [call.args[0] for call in site.download_content.await_args_list],
+                    ["original-0", "original-1", "original-2", "original-0"],
+                )
 
     async def test_exhausted_retry_stays_failed_after_later_rows_are_ingested(self):
         pdf = b"%PDF-1.6"
