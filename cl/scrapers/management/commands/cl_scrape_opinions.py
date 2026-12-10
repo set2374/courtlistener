@@ -1013,23 +1013,34 @@ class Command(ScraperCommand):
 
     @staticmethod
     def linked_archive_work(site, checkpoint, held_urls):
-        # Process recent additions first. A rotating historical budget ensures
-        # that early metadata holds cannot starve later unresolved publications.
+        # Reserve the recent share for new releases before rotating through the
+        # rest of the archive. Keep rotating any oversubscribed window so that
+        # unresolved originals cannot starve their peers.
         today = date.today()
         missing = sorted(
             ((item["case_dates"], item["download_urls"]) for item in site
              if item["download_urls"] not in checkpoint and item["download_urls"] not in held_urls),
             reverse=True,
         )
-        recent = [url for day, url in missing if day >= today - timedelta(days=60)]
-        historical = [url for day, url in missing if day < today - timedelta(days=60)]
+        current_cutoff = today - timedelta(days=14)
+        recent_cutoff = today - timedelta(days=60)
+        current, recent, historical = [], [], []
+        for day, url in missing:
+            if current_cutoff <= day <= today:
+                current.append(url)
+            elif day >= recent_cutoff:
+                recent.append(url)
+            else:
+                historical.append(url)
+
         def rotate_selection(urls, amount):
             if not urls or amount <= 0:
                 return []
             offset = today.toordinal() * amount % len(urls)
             return (urls[offset:] + urls[:offset])[:amount]
 
-        newest = rotate_selection(recent, 12)
+        newest = rotate_selection(current, 12)
+        newest.extend(rotate_selection(recent, 12 - len(newest)))
         return set(newest + rotate_selection(historical, 16 - len(newest)))
 
     async def link_publisher_document(self, site, item, court, ocr_available):

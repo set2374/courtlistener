@@ -134,6 +134,42 @@ class LinkedPublisherOriginalsTests(SimpleTestCase):
         self.assertNotIn("r0", work)
         self.assertEqual(len(work), 16)
 
+    def test_current_releases_take_priority_over_recent_backlog(self):
+        today = date(2026, 12, 10)
+        arrivals = [
+            listed("current", today - timedelta(days=6)),
+            listed("current-boundary", today - timedelta(days=14)),
+            listed("checkpoint", today),
+            listed("held", today),
+        ]
+        recent = [listed(f"r{i}", today - timedelta(days=30)) for i in range(40)]
+        old = [listed(f"h{i}", today - timedelta(days=90)) for i in range(20)]
+        with patch.object(scraper, "date", Mock(today=Mock(return_value=today))):
+            work = scraper.Command.linked_archive_work(
+                arrivals + recent + old, {"checkpoint": ()}, {"held"},
+            )
+        self.assertTrue({"current", "current-boundary"} <= work)
+        self.assertFalse({"checkpoint", "held"} & work)
+        self.assertEqual(len(work & {f"r{i}" for i in range(40)}), 10)
+        self.assertEqual(len(work & {f"h{i}" for i in range(20)}), 4)
+
+    def test_oversubscribed_current_window_rotates_and_retains_historical_share(self):
+        today = date(2026, 12, 10)
+        current = [listed(f"current{i}", today) for i in range(20)]
+        old = [listed(f"history{i}", today - timedelta(days=90)) for i in range(20)]
+        with patch.object(scraper, "date", Mock(today=Mock(return_value=today))):
+            first = scraper.Command.linked_archive_work(current + old, {}, set())
+        with patch.object(
+            scraper, "date", Mock(today=Mock(return_value=today + timedelta(days=1))),
+        ):
+            second = scraper.Command.linked_archive_work(current + old, {}, set())
+        current_urls = {item["download_urls"] for item in current}
+        self.assertEqual(len(first & current_urls), 12)
+        self.assertEqual(len(second & current_urls), 12)
+        self.assertEqual((first | second) & current_urls, current_urls)
+        self.assertEqual(len(first - current_urls), 4)
+        self.assertEqual(len(second - current_urls), 4)
+
     async def test_new_link_enters_existing_checkpoints_after_native_ocr(self):
         site = SimpleNamespace(
             download_content=AsyncMock(return_value=ORIGINAL),
