@@ -177,6 +177,9 @@ def needs_ocr(content, page_count: int | None = None) -> bool:
     Case: 08-9007   Document: 00115928542   Page: 2   Date Filed: 07/30/2009   Entry ID: 5364336
     Line 1
 
+    - PDF page separators: If the supplied page count agrees with the
+    extractor's form feed boundaries, a page without text requires OCR.
+
     - Character-per-page threshold: If `page_count` is provided,
     normalize the content (remove extra spaces/newlines) and divide the
     character count by the number of pages. If the result is less than
@@ -236,6 +239,12 @@ def needs_ocr(content, page_count: int | None = None) -> bool:
     # requires OCR. If the average number of characters per page is less than
     # CHARS_THRESHOLD_OCR_PER_PAGE, then OCR may be required.
     if page_count is not None:
+        pages = content.split("\f")
+        # pdftotext can emit a closing separator after the last physical page.
+        if len(pages) == page_count + 1 and not pages[-1].strip():
+            pages.pop()
+        if len(pages) == page_count and any(not page.strip() for page in pages):
+            return True
         cleaned_content = "".join(content.split())
         avg_chars_per_page = len(cleaned_content) / max(page_count, 1)
         if avg_chars_per_page < settings.CHARS_THRESHOLD_OCR_PER_PAGE:

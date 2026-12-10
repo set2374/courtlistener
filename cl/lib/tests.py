@@ -2263,6 +2263,23 @@ Case: 08-9007   Document: 00115928542   Page: 3   Date Filed: 07/30/2009   Entry
             msg="small text example should need OCR",
         )
 
+    def test_needs_ocr_for_an_image_page_in_a_mixed_pdf(self):
+        text = "Digitized opinion text. " * 50
+        for pages in ([text, "", text], [text, text, ""]):
+            for final_separator in ("", "\f"):
+                with self.subTest(pages=pages, final_separator=final_separator):
+                    extracted = "\f".join(pages) + final_separator
+                    self.assertTrue(needs_ocr(extracted, page_count=3))
+                    self.assertFalse(needs_ocr(extracted))
+
+    def test_text_only_pdf_ignores_its_closing_form_feed(self):
+        text = "Digitized opinion text. " * 50
+        self.assertFalse(needs_ocr(f"{text}\f{text}\f", page_count=2))
+
+    def test_unverified_form_feed_boundaries_use_existing_heuristics(self):
+        text = "Digitized opinion text. " * 50
+        self.assertFalse(needs_ocr(f"{text}\f\f", page_count=6))
+
     def test_needs_ocr_pg_of_new_line_no_content(self):
         """Test needs_ocr returns True for pages with no content.
 
