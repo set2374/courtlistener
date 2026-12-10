@@ -10,6 +10,7 @@ import unicodedata
 from datetime import date, timedelta
 from functools import cache
 from io import BytesIO
+from itertools import chain
 from pathlib import Path
 from stat import S_ISREG
 from types import ModuleType
@@ -78,6 +79,10 @@ class TransientOpinionSourceError(Exception):
     """An upstream court response that is safe to retry briefly."""
 
 
+class DisconnectedOpinionDownload(Exception):
+    """The court disconnected before returning an original."""
+
+
 TRANSIENT_SOURCE_ERRORS = (httpx.TransportError, TransientOpinionSourceError)
 
 
@@ -91,6 +96,7 @@ LEHIGH_SOURCE = "juriscraper.opinions.united_states.state.pactcompllehigh"
 CONNECTICUT_BOARD_SOURCE = "juriscraper.opinions.united_states.state.connworkcompcom"
 LEHIGH_ORIGINAL = re.compile(r"https://www[.]lccpa[.]org/opinions/PDFs/OPS[0-9]{2}/LCCPA_OP_[0-9]+[.]pdf")
 CA4_SOURCE = "juriscraper.opinions.united_states.federal_appellate.ca4"
+CA10_ARCHIVE_SOURCE = "juriscraper.opinions.united_states.federal_appellate.ca10_archive"
 QUALIFIED_ARCHIVE_PDF_MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -866,8 +872,14 @@ class Command(ScraperCommand):
         restored = 0
         skipped_invalid_documents = 0
         deferred_documents = 0
+        disconnected_documents = 0
+        deferred_downloads = []
         linked_to_inspect = self.linked_archive_work(site, checkpoint, checkpoint_holds) if linked_archive else set()
-        for i, item in enumerate(site):
+        # Let later rows proceed before re-requesting a disconnected original.
+        for i, item, retrying in chain(
+            ((i, item, False) for i, item in enumerate(site)),
+            ((i, item, True) for i, item in deferred_downloads),
+        ):
             url = item.get("download_urls")
             if url in checkpoint_holds:
                 skipped_invalid_documents += 1
@@ -960,6 +972,14 @@ class Command(ScraperCommand):
             except SingleDuplicateError:
                 if qualified_archive or linked_archive:
                     skipped_invalid_documents += 1
+            except DisconnectedOpinionDownload:
+                if retrying:
+                    disconnected_documents += 1
+                    update_site_hash = False
+                    logger.warning("Publisher original still disconnected: %s", url)
+                else:
+                    deferred_downloads.append((i, item))
+                    logger.info("Publisher original queued after disconnect: %s", url)
             except (BadContentError, InvalidDocumentError):
                 logger.warning(
                     "Invalid publisher document: %s", item["download_urls"]
@@ -1003,6 +1023,11 @@ class Command(ScraperCommand):
 
         if deferred_documents:
             raise CommandError(f"{site.court_id}: {deferred_documents} publisher originals await bounded review")
+        if disconnected_documents:
+            raise CommandError(
+                f"{site.court_id}: {disconnected_documents} publisher original(s) "
+                "still disconnected after one retry"
+            )
         if update_site_hash:
             await sync_to_async(dup_checker.update_site_hash)(site.hash)
         if skipped_invalid_documents:
@@ -1624,9 +1649,14 @@ class Command(ScraperCommand):
 
         # download content
         for sub_opinion in opinions_to_download:
-            content = await site.download_content(
-                sub_opinion["download_urls"], media_root=settings.MEDIA_ROOT
-            )
+            try:
+                content = await site.download_content(
+                    sub_opinion["download_urls"], media_root=settings.MEDIA_ROOT
+                )
+            except httpx.RemoteProtocolError as error:
+                if site.court_id != CA10_ARCHIVE_SOURCE:
+                    raise
+                raise DisconnectedOpinionDownload from error
             opinions_content.append(
                 (sub_opinion, content, sha1(force_bytes(content)))
             )
