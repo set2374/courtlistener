@@ -36,6 +36,7 @@ from cl.lib.command_utils import ScraperCommand, logger
 from cl.lib.crypto import sha1, sha256
 from cl.lib.decorators import retry
 from cl.lib.microservice_utils import microservice
+from cl.lib.privacy_tools import anonymize, set_blocked_status
 from cl.lib.string_utils import trunc
 from cl.people_db.lookup_utils import lookup_judges_by_messy_str
 from cl.scrapers import ca4_editions, ca5_editions, ca7_editions
@@ -44,7 +45,10 @@ from cl.scrapers.exceptions import (
     ConsecutiveDuplicatesError,
     SingleDuplicateError,
 )
-from cl.scrapers.tasks import extract_opinion_content
+from cl.scrapers.tasks import (
+    extract_opinion_content,
+    find_citations_and_parentheticals_for_opinion_by_pks,
+)
 from cl.scrapers.utils import (
     check_duplicate_ingestion,
     get_child_court,
@@ -84,6 +88,7 @@ DELAWARE_CCLD = re.compile(
 
 MICHIGAN_CATALOGUE = "juriscraper.opinions.united_states.state.michigan_business_catalogue"
 LEHIGH_SOURCE = "juriscraper.opinions.united_states.state.pactcompllehigh"
+CONNECTICUT_BOARD_SOURCE = "juriscraper.opinions.united_states.state.connworkcompcom"
 LEHIGH_ORIGINAL = re.compile(r"https://www[.]lccpa[.]org/opinions/PDFs/OPS[0-9]{2}/LCCPA_OP_[0-9]+[.]pdf")
 CA4_SOURCE = "juriscraper.opinions.united_states.federal_appellate.ca4"
 QUALIFIED_ARCHIVE_PDF_MAX_BYTES = 16 * 1024 * 1024
@@ -1029,6 +1034,32 @@ class Command(ScraperCommand):
 
     async def link_publisher_document(self, site, item, court, ocr_available):
         content = await site.download_content(item["download_urls"], media_root=settings.MEDIA_ROOT)
+        if getattr(site, "publisher_original_is_text", False) is True:
+            if court.pk != "connworkcompcom" or site.court_id != CONNECTICUT_BOARD_SOURCE:
+                raise InvalidDocumentError("This publisher is not registered for verified opinion text")
+            try:
+                text = content.decode("utf-8")
+            except (AttributeError, UnicodeError) as error:
+                raise InvalidDocumentError("Publisher opinion is not UTF-8 text") from error
+            if not 1000 <= len(content) <= 200_000 or anonymize(text)[1]:
+                raise InvalidDocumentError("Publisher text needs document or privacy review")
+            item = dict(item, verified_publisher_text=text)
+        else:
+            text = await self.extract_linked_publisher_pdf(content, ocr_available)
+
+        if not isinstance(text, str) or not text.strip():
+            raise InvalidDocumentError("Publisher original has no extracted text")
+        docket, filed = site.identify_publisher_document(item, text)
+        item = dict(item, docket_numbers=docket, case_dates=filed, content=content)
+        if await Opinion.objects.filter(sha1=sha1(content)).aexists():
+            raise InvalidDocumentError("Publisher original digest already has a stored identity")
+        resolved_docket = await sync_to_async(self.check_archive_docket_edition)(
+            site, item, court, {item["download_urls"]}, linked_archive=True,
+        )
+        return item, resolved_docket
+
+    @staticmethod
+    async def extract_linked_publisher_pdf(content, ocr_available):
         with BytesIO(content) as original:
             response = await microservice("document-extract", file=original, file_type="pdf")
         response.raise_for_status()
@@ -1044,16 +1075,7 @@ class Command(ScraperCommand):
             if extraction.get("extracted_by_ocr") is not True:
                 raise InvalidDocumentError("Publisher scan did not return verified OCR")
             text = extraction.get("content")
-        if not isinstance(text, str) or not text.strip():
-            raise InvalidDocumentError("Publisher original has no extracted text")
-        docket, filed = site.identify_publisher_document(item, text)
-        item = dict(item, docket_numbers=docket, case_dates=filed, content=content)
-        if await Opinion.objects.filter(sha1=sha1(content)).aexists():
-            raise InvalidDocumentError("Publisher original digest already has a stored identity")
-        resolved_docket = await sync_to_async(self.check_archive_docket_edition)(
-            site, item, court, {item["download_urls"]}, linked_archive=True,
-        )
-        return item, resolved_docket
+        return text
 
     @staticmethod
     async def puerto_rico_original(site, item):
@@ -1225,6 +1247,8 @@ class Command(ScraperCommand):
                             and re.fullmatch(r"[0-9a-f]{64}", reviewed_sha256) is not None
                         )
                     )
+                elif court.pk == "connworkcompcom" and callable(publisher_matches):
+                    allowed_identity = (status, source) == ("Unknown", ClusterSources.COURT_WEBSITE)
                 if (
                     url in held_urls or url in checkpoint or court_id != court.pk
                     or not docket or not filed or not 0 <= (listed_date - filed).days <= max_listing_lag
@@ -1728,6 +1752,7 @@ class Command(ScraperCommand):
         child_court = await sync_to_async(get_child_court)(
             item.get("child_courts", ""), court.id
         )
+        publisher_text = item.get("verified_publisher_text")
 
         (
             docket,
@@ -1739,11 +1764,18 @@ class Command(ScraperCommand):
             item, child_court or court, opinions_content,
             resolved_docket=resolved_docket,
             qualified_archive_storage=(
-                site.court_id in CA9_SOURCES
+                publisher_text is not None
+                or site.court_id in CA9_SOURCES
                 or getattr(site, "verify_ca4_editions", False)
                 or callable(getattr(site, "qualify_publisher_original", None))
             ),
+            qualified_archive_extension=".txt" if publisher_text is not None else ".pdf",
         )
+        if publisher_text is not None:
+            opinion, = opinions
+            cluster.docket = docket
+            opinion.cluster = cluster
+            await sync_to_async(set_blocked_status)(opinion, publisher_text, "txt")
 
         await sync_to_async(save_everything)(
             items={
@@ -1756,7 +1788,12 @@ class Command(ScraperCommand):
         )
 
         for opinion in opinions:
-            await self.queue_opinion_extraction(opinion.pk, site, ocr_available)
+            if publisher_text is None:
+                await self.queue_opinion_extraction(opinion.pk, site, ocr_available)
+            else:
+                await sync_to_async(find_citations_and_parentheticals_for_opinion_by_pks.apply_async)(
+                    ([opinion.pk], False, False, True)
+                )
             logger.info(
                 "Successfully added opinion %s: %s",
                 opinion.pk,

@@ -168,3 +168,59 @@ class LinkedPublisherOriginalsTests(SimpleTestCase):
             with self.assertRaises(InvalidDocumentError):
                 await scraper.Command().link_publisher_document(site, listed(), COURT, True)
         site.identify_publisher_document.assert_not_called()
+
+    async def test_connecticut_publisher_text_keeps_verified_bytes_without_pdf_extraction(self):
+        text = "Connecticut opinion text.\n" * 50
+        site = SimpleNamespace(
+            court_id=scraper.CONNECTICUT_BOARD_SOURCE,
+            publisher_original_is_text=True,
+            download_content=AsyncMock(return_value=text.encode()),
+            identify_publisher_document=Mock(return_value=(DOCKET, LISTED)),
+        )
+        court = SimpleNamespace(pk="connworkcompcom")
+        query = Mock(return_value=SimpleNamespace(aexists=AsyncMock(return_value=False)))
+        docket = SimpleNamespace(pk=30)
+        with (
+            patch.object(scraper, "microservice", AsyncMock()) as doctor,
+            patch.object(scraper, "Opinion", objects=Mock(filter=query)),
+            patch.object(scraper.Command, "check_archive_docket_edition", return_value=docket),
+        ):
+            command = scraper.Command()
+            result, resolved = await command.link_publisher_document(site, listed(), court, True)
+            with self.assertRaises(InvalidDocumentError):
+                await command.link_publisher_document(site, listed(), COURT, True)
+            site.download_content.return_value = (text + "Private identifier 123-45-6789").encode()
+            with self.assertRaises(InvalidDocumentError):
+                await command.link_publisher_document(site, listed(), court, True)
+        self.assertEqual(result["verified_publisher_text"], text)
+        self.assertEqual(result["content"], text.encode())
+        self.assertIs(resolved, docket)
+        site.identify_publisher_document.assert_called_once()
+        doctor.assert_not_awaited()
+
+    async def test_connecticut_publisher_text_is_stored_and_privacy_checked_before_save(self):
+        court = SimpleNamespace(pk="connworkcompcom", id="connworkcompcom")
+        site = SimpleNamespace(court_id=scraper.CONNECTICUT_BOARD_SOURCE)
+        opinion = SimpleNamespace(pk=500)
+        docket, cluster = SimpleNamespace(), SimpleNamespace()
+        item = dict(listed(), case_names="Alpha v. Example Company",
+                    verified_publisher_text="Verified official text")
+        with (
+            patch.object(scraper.Command, "get_opinions_content", AsyncMock(return_value=[])),
+            patch.object(scraper.Command, "queue_opinion_extraction", AsyncMock()) as extract,
+            patch.object(scraper, "get_child_court", return_value=None),
+            patch.object(scraper, "make_objects", return_value=(docket, [opinion], cluster, [], None)) as make,
+            patch.object(scraper, "set_blocked_status") as privacy,
+            patch.object(scraper, "save_everything") as save,
+            patch.object(scraper.find_citations_and_parentheticals_for_opinion_by_pks, "apply_async") as cite,
+        ):
+            save.side_effect = lambda **kwargs: privacy.assert_called_once()
+            await scraper.Command().ingest_a_case(item, None, True, site, Mock(), court)
+        self.assertTrue(make.call_args.kwargs["qualified_archive_storage"])
+        self.assertEqual(make.call_args.kwargs["qualified_archive_extension"], ".txt")
+        self.assertIs(opinion.cluster, cluster)
+        self.assertIs(cluster.docket, docket)
+        privacy.assert_called_once_with(opinion, "Verified official text", "txt")
+        save.assert_called_once()
+        cite.assert_called_once_with(([opinion.pk], False, False, True))
+        extract.assert_not_awaited()
