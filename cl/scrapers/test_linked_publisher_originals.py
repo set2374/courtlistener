@@ -32,6 +32,11 @@ class ReviewedRegister(list):
         return scraper.sha256(ORIGINAL) if url == URL else None
 
 
+class CommissionRegister(ReviewedRegister):
+    def publisher_checkpoint_matches(self, url, docket, filed):
+        return (url, docket, filed) == (URL, DOCKET, LISTED)
+
+
 class LinkedPublisherOriginalsTests(SimpleTestCase):
     def test_reviewed_checkpoint_uses_the_reviewed_sha256(self):
         query = Mock()
@@ -55,6 +60,41 @@ class LinkedPublisherOriginalsTests(SimpleTestCase):
                 )
                 self.assertEqual(set(result), {URL} if digest_matches else set())
                 self.assertEqual(holds, set() if digest_matches else {URL})
+
+    def test_commission_checkpoint_requires_official_status_and_manual_digest(self):
+        for court_id, status, source, witness, matching_bytes, accepted in (
+            ("arkworkcompcom", "Unknown", ClusterSources.COURT_WEBSITE, None, True, True),
+            ("arkworkcompcom", "Unpublished", ClusterSources.COURT_WEBSITE, None, True, True),
+            ("arkworkcompcom", "Unknown", ClusterSources.MANUAL_INPUT, scraper.sha256(ORIGINAL), True, True),
+            ("arkworkcompcom", "Unknown", ClusterSources.MANUAL_INPUT, None, True, False),
+            ("arkworkcompcom", "Unpublished", ClusterSources.MANUAL_INPUT, "invalid", True, False),
+            ("arkworkcompcom", "Unpublished", ClusterSources.MANUAL_INPUT, scraper.sha256(ORIGINAL), False, False),
+            ("arkworkcompcom", "Published", ClusterSources.COURT_WEBSITE, None, True, False),
+            (COURT.pk, "Unknown", ClusterSources.COURT_WEBSITE, None, True, False),
+            (COURT.pk, "Unpublished", ClusterSources.MANUAL_INPUT, scraper.sha256(ORIGINAL), True, False),
+        ):
+            with self.subTest(court_id=court_id, status=status, source=source, witness=witness, matching_bytes=matching_bytes):
+                query = Mock()
+                query.annotate.return_value = query
+                query.values_list.return_value = query
+                url, _, *payload, _, _ = stored()
+                query.iterator.return_value = iter([(url, court_id, *payload, status, source)])
+                site = CommissionRegister([listed()])
+                holds = set()
+                with (
+                    patch.object(site, "publisher_checkpoint_sha256", return_value=witness),
+                    patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=query))),
+                    patch.object(scraper.Command, "stored_archive_digest_matches", return_value=matching_bytes) as digest_check,
+                ):
+                    result = scraper.Command.published_original_checkpoint(
+                        site, SimpleNamespace(pk=court_id), linked_archive=True, held_urls=holds,
+                    )
+                if accepted:
+                    self.assertEqual(result, {URL: (1, DIGEST, 100)})
+                    digest_check.assert_called_once_with("original.pdf", DIGEST, limit=25_000_000, sha256_digest=witness)
+                else:
+                    self.assertFalse(result)
+                self.assertEqual(holds, set() if accepted else {URL})
 
     def checkpoint(self, rows):
         query = Mock()

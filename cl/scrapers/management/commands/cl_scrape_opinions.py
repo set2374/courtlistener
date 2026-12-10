@@ -1211,17 +1211,31 @@ class Command(ScraperCommand):
             url = lookup_urls[stored_url]
             if linked_archive:
                 _, listed_date = expected[url]
+                status, source = linked_identity
+                reviewed_sha256 = publisher_sha256(url) if publisher_sha256 is not None else None
+                allowed_identity = (status, source) == ("Unpublished", ClusterSources.COURT_WEBSITE)
+                if court.pk == "arkworkcompcom" and callable(publisher_matches):
+                    # Commissioners and ALJs do not mark every original with a
+                    # publication designation. Manual intake needs a PDF witness.
+                    allowed_identity = status in {"Unknown", "Unpublished"} and (
+                        source == ClusterSources.COURT_WEBSITE
+                        or (
+                            source == ClusterSources.MANUAL_INPUT
+                            and isinstance(reviewed_sha256, str)
+                            and re.fullmatch(r"[0-9a-f]{64}", reviewed_sha256) is not None
+                        )
+                    )
                 if (
                     url in held_urls or url in checkpoint or court_id != court.pk
                     or not docket or not filed or not 0 <= (listed_date - filed).days <= max_listing_lag
                     or len(digest) != 40 or not path
-                    or tuple(linked_identity) != ("Unpublished", ClusterSources.COURT_WEBSITE)
+                    or not allowed_identity
                     or cluster_blocked is not (cluster_date is not None)
                     or docket_blocked is not False or docket_date is not None
                     or main_version is not None
                     or not Command.stored_archive_digest_matches(
                         path, digest, limit=25_000_000,
-                        sha256_digest=publisher_sha256(url) if publisher_sha256 is not None else None,
+                        sha256_digest=reviewed_sha256,
                     )
                 ):
                     checkpoint.pop(url, None)
