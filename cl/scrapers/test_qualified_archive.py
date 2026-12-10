@@ -451,7 +451,8 @@ class OriginalRestorationTest(TestCase):
 
 
 class QualifiedArchiveFileTest(TestCase):
-    def allocate(self, url, *, reserved=False, present=False, body=PDF):
+    def allocate(self, url, *, reserved=False, present=False, body=PDF,
+                 content=PDF, max_bytes=scraper.QUALIFIED_ARCHIVE_PDF_MAX_BYTES):
         storage = Mock(
             exists=Mock(return_value=present),
             save=Mock(side_effect=lambda path, *args, **kwargs: path),
@@ -459,13 +460,13 @@ class QualifiedArchiveFileTest(TestCase):
         )
         field = Mock(storage=storage, max_length=100)
         field.generate_filename.side_effect = lambda _, name: f"pdf/2026/12/04/{name}"
-        opinion = SimpleNamespace(download_url=url, sha1=DIGEST, local_path=SimpleNamespace(field=field))
+        opinion = SimpleNamespace(download_url=url, sha1=sha1(content).hexdigest(), local_path=SimpleNamespace(field=field))
         query = Mock(exists=Mock(return_value=reserved))
         with (
             patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=query))),
             patch.object(scraper, "default_storage", storage),
         ):
-            scraper.save_qualified_archive_file(opinion, ContentFile(PDF))
+            scraper.save_qualified_archive_file(opinion, ContentFile(content), max_bytes=max_bytes)
         return opinion.local_path, storage
 
     def test_distinct_publisher_originals_get_distinct_native_paths(self):
@@ -478,6 +479,21 @@ class QualifiedArchiveFileTest(TestCase):
     def test_missing_but_referenced_path_cannot_be_reused(self):
         with self.assertRaisesRegex(InvalidDocumentError, "native reference"):
             self.allocate(URL, reserved=True)
+
+    def test_revised_bytes_at_same_publisher_get_a_separate_path(self):
+        first, _ = self.allocate(URL)
+        revised = PDF + b"corrected publication"
+        second, _ = self.allocate(URL, content=revised, body=revised)
+        self.assertNotEqual(first, second)
+
+    def test_archive_caller_can_preserve_a_larger_verified_pdf_limit(self):
+        size = scraper.QUALIFIED_ARCHIVE_PDF_MAX_BYTES + 1
+        large = PDF.ljust(size, b"x")
+        with self.assertRaisesRegex(InvalidDocumentError, "archive size bound"):
+            self.allocate(URL, content=large, body=large)
+        path, storage = self.allocate(URL, content=large, body=large, max_bytes=size)
+        storage.save.assert_called_once()
+        self.assertEqual(storage.save.call_args.args[0], path)
 
     def test_interrupted_write_is_reused_only_when_the_exact_bytes_match(self):
         _, storage = self.allocate(URL, present=True)

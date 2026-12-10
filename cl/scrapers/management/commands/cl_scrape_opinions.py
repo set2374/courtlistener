@@ -86,6 +86,7 @@ MICHIGAN_CATALOGUE = "juriscraper.opinions.united_states.state.michigan_business
 LEHIGH_SOURCE = "juriscraper.opinions.united_states.state.pactcompllehigh"
 LEHIGH_ORIGINAL = re.compile(r"https://www[.]lccpa[.]org/opinions/PDFs/OPS[0-9]{2}/LCCPA_OP_[0-9]+[.]pdf")
 CA4_SOURCE = "juriscraper.opinions.united_states.federal_appellate.ca4"
+QUALIFIED_ARCHIVE_PDF_MAX_BYTES = 16 * 1024 * 1024
 
 
 CA9_SOURCES = frozenset(
@@ -404,6 +405,7 @@ def make_objects(
     *,
     resolved_docket: Docket | None = None,
     qualified_archive_storage: bool = False,
+    qualified_archive_max_bytes: int = QUALIFIED_ARCHIVE_PDF_MAX_BYTES,
 ) -> tuple[
     Docket,
     list[Opinion],
@@ -523,7 +525,9 @@ def make_objects(
         file_name = trunc(item["case_names"].lower(), 75) + extension
         opinion.file_with_date = cluster.date_filed
         if qualified_archive_storage:
-            save_qualified_archive_file(opinion, cf)
+            save_qualified_archive_file(
+                opinion, cf, max_bytes=qualified_archive_max_bytes
+            )
         else:
             opinion.local_path.save(file_name, cf, save=False)
         check_duplicate_ingestion(opinion.local_path.name)
@@ -533,8 +537,13 @@ def make_objects(
     return docket, opinions, cluster, citations, originating_court_info
 
 
-def save_qualified_archive_file(opinion: Opinion, content: ContentFile) -> None:
+def save_qualified_archive_file(
+    opinion: Opinion, content: ContentFile, *,
+    max_bytes: int = QUALIFIED_ARCHIVE_PDF_MAX_BYTES,
+) -> None:
     """Allocate the native path by publisher identity and bytes, not the caption."""
+    if content.size > max_bytes:
+        raise InvalidDocumentError("Publisher original exceeds its archive size bound")
     field = opinion.local_path.field
     identity = sha1(force_bytes(f"{opinion.download_url}:{opinion.sha1}"))
     path = field.generate_filename(opinion, f"archive-{identity}.pdf")
@@ -544,7 +553,7 @@ def save_qualified_archive_file(opinion: Opinion, content: ContentFile) -> None:
         saved = field.storage.save(path, content, max_length=field.max_length)
         if saved != path:
             raise InvalidDocumentError("Native storage could not reserve the original path")
-    if not Command.stored_archive_digest_matches(path, opinion.sha1):
+    if not Command.stored_archive_digest_matches(path, opinion.sha1, limit=max_bytes):
         raise InvalidDocumentError("Archive storage bytes do not match the publisher original")
     opinion.local_path = path
 
@@ -1395,7 +1404,7 @@ class Command(ScraperCommand):
         return min(originals, key=lambda row: (not row.text_chars, row.pk))
 
     @staticmethod
-    def stored_archive_digest_matches(path, digest, *, limit=16 * 1024 * 1024, sha256_digest=None):
+    def stored_archive_digest_matches(path, digest, *, limit=QUALIFIED_ARCHIVE_PDF_MAX_BYTES, sha256_digest=None):
         try:
             with default_storage.open(path, "rb") as original:
                 body = original.read(limit + 1)
