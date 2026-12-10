@@ -98,6 +98,27 @@ def searchable_witness(row, status):
     )
 
 
+async def verify_current_amendment(item, digest):
+    """Resolve an amendment notice only to its verified current public edition."""
+    year, number = docket_identity(item["docket_numbers"])
+    matches = Opinion.objects.filter(
+        cluster__docket__court_id="ca4",
+        cluster__docket__docket_number__regex=rf"^{year}-0*{number}$",
+        cluster__date_filed__lte=item["case_dates"],
+        main_version__isnull=True,
+        download_url=item["download_urls"],
+        sha1=digest,
+    ).values_list(*WITNESS_FIELDS)[:2]
+    witnesses = [witness async for witness in matches]
+    if (
+        len(witnesses) != 1
+        or not (witnesses[0][1] or "").strip()
+        or not searchable_witness(witnesses[0], item["precedential_statuses"])
+    ):
+        raise InvalidDocumentError("Fourth Circuit amended edition requires verification")
+    return True
+
+
 async def already_indexed(item, content, digest):
     """Use verified copies as duplicate evidence before the existing writer runs."""
     url = item["download_urls"]
@@ -112,6 +133,8 @@ async def already_indexed(item, content, digest):
             "GovInfo package conflicts with the listed docket"
         )
     status, filed = item["precedential_statuses"], item["case_dates"]
+    if direct and item.get("other_dates") == ca4.amended_release_date(filed):
+        return await verify_current_amendment(item, digest)
     current = Opinion.objects.filter(
         cluster__docket__court_id="ca4",
         cluster__date_filed=filed,

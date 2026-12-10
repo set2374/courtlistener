@@ -86,6 +86,42 @@ class FourthCircuitEditionTests(IsolatedAsyncioTestCase):
             with self.subTest(witness=witness), self.assertRaisesRegex(InvalidDocumentError, "same-day edition"):
                 await self.decide(incoming_gov, sibling_text, [witness])
 
+    async def test_amended_release_requires_one_exact_current_public_digest(self):
+        release = date(2026, 12, 9)
+        amended = dict(
+            ITEM, download_urls=OFFICIAL.replace(".P.pdf", ".p.pdf"),
+            case_dates=release, other_dates="Amended release 2026-12-09",
+        )
+        visible = (amended["download_urls"], COURT_TEXT, "Published", False, None, False, None)
+        private = (*visible[:5], True, FILED)
+        empty_text = (visible[0], "", *visible[2:])
+
+        async def rows(witnesses):
+            for witness in witnesses:
+                yield witness
+
+        for witnesses in ([visible], [], [visible, visible], [private], [empty_text]):
+            with (
+                self.subTest(witnesses=witnesses),
+                patch.object(ca4_editions.Opinion.objects, "filter") as query,
+                patch.object(ca4_editions, "microservice", new_callable=AsyncMock) as extract,
+            ):
+                query.return_value.values_list.return_value.__getitem__.return_value = rows(witnesses)
+                if witnesses == [visible]:
+                    self.assertTrue(await ca4_editions.already_indexed(amended, b"%PDF-amended", "digest"))
+                else:
+                    with self.assertRaisesRegex(InvalidDocumentError, "amended edition requires verification"):
+                        await ca4_editions.already_indexed(amended, b"%PDF-amended", "digest")
+                query.assert_called_once_with(
+                    cluster__docket__court_id="ca4",
+                    cluster__docket__docket_number__regex=r"^25-0*5$",
+                    cluster__date_filed__lte=release,
+                    main_version__isnull=True,
+                    download_url=amended["download_urls"],
+                    sha1="digest",
+                )
+                extract.assert_not_awaited()
+
     async def test_admits_fresh_document_and_keeps_native_digest_check(self):
         self.assertFalse(await self.decide(ITEM, COURT_TEXT, []))
         visible = (OFFICIAL, COURT_TEXT, "Published", False, None, False, None)
