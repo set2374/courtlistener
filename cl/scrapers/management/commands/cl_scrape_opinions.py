@@ -13,7 +13,7 @@ from io import BytesIO
 from pathlib import Path
 from stat import S_ISREG
 from types import ModuleType
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -406,6 +406,7 @@ def make_objects(
     resolved_docket: Docket | None = None,
     qualified_archive_storage: bool = False,
     qualified_archive_max_bytes: int = QUALIFIED_ARCHIVE_PDF_MAX_BYTES,
+    qualified_archive_extension: Literal[".pdf", ".txt"] = ".pdf",
 ) -> tuple[
     Docket,
     list[Opinion],
@@ -526,7 +527,10 @@ def make_objects(
         opinion.file_with_date = cluster.date_filed
         if qualified_archive_storage:
             save_qualified_archive_file(
-                opinion, cf, max_bytes=qualified_archive_max_bytes
+                opinion,
+                cf,
+                max_bytes=qualified_archive_max_bytes,
+                extension=qualified_archive_extension,
             )
         else:
             opinion.local_path.save(file_name, cf, save=False)
@@ -540,13 +544,14 @@ def make_objects(
 def save_qualified_archive_file(
     opinion: Opinion, content: ContentFile, *,
     max_bytes: int = QUALIFIED_ARCHIVE_PDF_MAX_BYTES,
+    extension: Literal[".pdf", ".txt"] = ".pdf",
 ) -> None:
     """Allocate the native path by publisher identity and bytes, not the caption."""
     if content.size > max_bytes:
         raise InvalidDocumentError("Publisher original exceeds its archive size bound")
     field = opinion.local_path.field
     identity = sha1(force_bytes(f"{opinion.download_url}:{opinion.sha1}"))
-    path = field.generate_filename(opinion, f"archive-{identity}.pdf")
+    path = field.generate_filename(opinion, f"archive-{identity}{extension}")
     if Opinion.objects.filter(local_path=path).exists():
         raise InvalidDocumentError("Publisher original path already has a native reference")
     if not field.storage.exists(path):

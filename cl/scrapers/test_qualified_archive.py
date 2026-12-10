@@ -452,21 +452,24 @@ class OriginalRestorationTest(TestCase):
 
 class QualifiedArchiveFileTest(TestCase):
     def allocate(self, url, *, reserved=False, present=False, body=PDF,
-                 content=PDF, max_bytes=scraper.QUALIFIED_ARCHIVE_PDF_MAX_BYTES):
+                 content=PDF, max_bytes=scraper.QUALIFIED_ARCHIVE_PDF_MAX_BYTES,
+                 extension=".pdf"):
         storage = Mock(
             exists=Mock(return_value=present),
             save=Mock(side_effect=lambda path, *args, **kwargs: path),
             open=Mock(side_effect=lambda *_: BytesIO(body)),
         )
         field = Mock(storage=storage, max_length=100)
-        field.generate_filename.side_effect = lambda _, name: f"pdf/2026/12/04/{name}"
+        field.generate_filename.side_effect = lambda _, name: f"{extension[1:]}/2026/12/04/{name}"
         opinion = SimpleNamespace(download_url=url, sha1=sha1(content).hexdigest(), local_path=SimpleNamespace(field=field))
         query = Mock(exists=Mock(return_value=reserved))
         with (
             patch.object(scraper, "Opinion", objects=Mock(filter=Mock(return_value=query))),
             patch.object(scraper, "default_storage", storage),
         ):
-            scraper.save_qualified_archive_file(opinion, ContentFile(content), max_bytes=max_bytes)
+            scraper.save_qualified_archive_file(
+                opinion, ContentFile(content), max_bytes=max_bytes, extension=extension,
+            )
         return opinion.local_path, storage
 
     def test_distinct_publisher_originals_get_distinct_native_paths(self):
@@ -479,6 +482,21 @@ class QualifiedArchiveFileTest(TestCase):
     def test_missing_but_referenced_path_cannot_be_reused(self):
         with self.assertRaisesRegex(InvalidDocumentError, "native reference"):
             self.allocate(URL, reserved=True)
+
+    def test_verified_text_uses_its_own_namespace_and_checksum(self):
+        first = b"Supreme Court of Georgia - original text"
+        second = b"Supreme Court of Georgia - another source edition"
+        first_path, storage = self.allocate(
+            URL, body=first, content=first, extension=".txt",
+        )
+        second_path, _ = self.allocate(
+            URL, body=second, content=second, extension=".txt",
+        )
+        self.assertRegex(first_path, r"^txt/2026/12/04/archive-[a-f0-9]{40}\.txt$")
+        self.assertNotEqual(first_path, second_path)
+        storage.save.assert_called_once()
+        with self.assertRaisesRegex(InvalidDocumentError, "native reference"):
+            self.allocate(URL, reserved=True, body=first, content=first, extension=".txt")
 
     def test_revised_bytes_at_same_publisher_get_a_separate_path(self):
         first, _ = self.allocate(URL)
