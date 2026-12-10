@@ -199,11 +199,48 @@ def validate_stamp(stamp, cache):
         raise ValueError("Receipt PDF bytes disagree with the filing proof")
 
 
+def exact_current_district_holding(stamp, court):
+    """Recognize a verified public PDF without choosing a docket for import."""
+    rows = list(
+        Opinion.objects.filter(download_url=stamp["pdf"], main_version__isnull=True)
+        .select_related("cluster__docket")
+        .only(
+            "pk", "sha1", "plain_text", "cluster__blocked", "cluster__date_blocked",
+            "cluster__date_filed", "cluster__docket__court_id",
+            "cluster__docket__docket_number", "cluster__docket__docket_number_raw",
+            "cluster__docket__pacer_case_id", "cluster__docket__blocked",
+            "cluster__docket__date_blocked",
+        ).order_by("pk")[:2]
+    )
+    if len(rows) != 1:
+        return None
+    opinion = rows[0]
+    cluster = opinion.cluster
+    docket = cluster.docket
+    if (
+        opinion.sha1 != stamp["sha1"] or not (opinion.plain_text or "").strip()
+        or cluster.blocked or cluster.date_blocked is not None
+        or cluster.date_filed != date.fromisoformat(stamp["filed_date"])
+        or docket.court_id != court or docket.blocked or docket.date_blocked is not None
+        or stamp["docket_number"] not in (docket.docket_number, docket.docket_number_raw)
+        or not docket.pacer_case_id
+    ):
+        return None
+    family = Docket.objects.filter(court_id=court, pacer_case_id=docket.pacer_case_id)
+    if family.filter(Q(blocked=True) | Q(date_blocked__isnull=False)).exists():
+        return None
+    return {"status": "already_held_by_source_or_bytes", "opinion_ids": [opinion.pk]}
+
+
 def resolve_filing(stamp, court, repeated):
     if not court:
         return {"status": "court_needs_resolution"}
     dockets = matching_dockets(court, stamp["docket_number"])
     if len(dockets) != 1:
+        if dockets and DISTRICT_DOCKET.fullmatch(stamp["docket_number"]):
+            holding = exact_current_district_holding(stamp, court)
+            if holding is not None:
+                return holding
         return {"status": "docket_identity_unresolved"}
     docket = dockets[0]
     if docket.blocked or not docket.docket_number_raw or not docket.case_name:

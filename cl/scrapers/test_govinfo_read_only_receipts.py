@@ -494,6 +494,54 @@ class ReadOnlyReceiptTest(TestCase):
                     self.assertEqual(receipt["status"], expected)
                     self.assertNotIn("receipt", receipt)
 
+    def test_ambiguous_docket_can_only_prove_an_exact_current_public_holding(self):
+        stamp = {
+            "docket_number": "1:26-cv-00999", "filed_date": "2026-12-02",
+            "pdf": "https://www.govinfo.gov/synthetic.pdf", "sha1": "a" * 40,
+        }
+        signed_day = date(2026, 12, 2)
+        exact_docket = dict(court_id="caed", docket_number=stamp["docket_number"],
+                            docket_number_raw=stamp["docket_number"], pacer_case_id="99",
+                            blocked=False, date_blocked=None)
+        exact_cluster = dict(blocked=False, date_blocked=None, date_filed=signed_day)
+        exact_opinion = dict(pk=101, sha1=stamp["sha1"], plain_text="Public text")
+        cases = (
+            ({}, {}, {}, 1, False, True),
+            ({}, {}, {}, 0, False, False),
+            ({}, {}, {}, 2, False, False),
+            ({}, {}, {}, 1, True, False),
+            ({"sha1": "b" * 40}, {}, {}, 1, False, False),
+            ({"plain_text": " "}, {}, {}, 1, False, False),
+            ({}, {"date_filed": date(2026, 12, 1)}, {}, 1, False, False),
+            ({}, {"blocked": True}, {}, 1, False, False),
+            ({}, {"date_blocked": signed_day}, {}, 1, False, False),
+            ({}, {}, {"court_id": "cacd"}, 1, False, False),
+            ({}, {}, {"docket_number": "other", "docket_number_raw": "other"}, 1, False, False),
+            ({}, {}, {"pacer_case_id": None}, 1, False, False),
+            ({}, {}, {"blocked": True}, 1, False, False),
+        )
+        for opinion, cluster, docket, count, blocked_family, expected in cases:
+            with (
+                self.subTest(opinion=opinion, cluster=cluster, docket=docket, count=count),
+                patch.object(prepare, "matching_dockets", return_value=[object(), object()]),
+                patch.object(prepare.Opinion.objects, "filter") as query,
+                patch.object(prepare.Docket.objects, "filter") as family,
+                patch.object(prepare, "intake_receipt") as write_receipt,
+            ):
+                match = SimpleNamespace(**{**exact_opinion, **opinion},
+                    cluster=SimpleNamespace(**{**exact_cluster, **cluster},
+                                            docket=SimpleNamespace(**{**exact_docket, **docket})))
+                exact = query.return_value.select_related.return_value.only.return_value.order_by.return_value
+                exact.__getitem__.return_value = [match] * count
+                family.return_value.filter.return_value.exists.return_value = blocked_family
+                result = prepare.resolve_filing(stamp, "caed", repeated=False)
+                self.assertEqual(
+                    result, {"status": "already_held_by_source_or_bytes", "opinion_ids": [101]}
+                    if expected else {"status": "docket_identity_unresolved"},
+                )
+                query.assert_called_once_with(download_url=stamp["pdf"], main_version__isnull=True)
+                write_receipt.assert_not_called()
+
     def test_index_private_match_cannot_witness_same_day_import(self):
         court, docket_number, filed = "caed", "1:26-cv-00999", date(2026, 12, 2)
         candidate = {"status": "same_day_opinion_identity_unresolved"}
