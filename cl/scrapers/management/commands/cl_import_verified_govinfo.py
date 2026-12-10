@@ -421,6 +421,8 @@ def save_filing(filing, docket, pdf):
         docket.court,
         [({"download_urls": public_url, "types": Opinion.TRIAL_COURT}, pdf, filing.sha1)],
         resolved_docket=docket,
+        qualified_archive_storage=True,
+        qualified_archive_max_bytes=PDF_LIMIT,
     )
     opinion = opinions[0]
     try:

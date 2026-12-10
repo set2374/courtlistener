@@ -263,6 +263,8 @@ class NevadaTransferReceiptTest(TestCase):
                 self.assertEqual(make.call_args.args[0]["case_names"], expected)
                 self.assertEqual(make.call_args.args[2][0][0]["download_urls"], self.source_url)
                 self.assertIs(make.call_args.kwargs["resolved_docket"], docket)
+                self.assertTrue(make.call_args.kwargs["qualified_archive_storage"])
+                self.assertEqual(make.call_args.kwargs["qualified_archive_max_bytes"], intake.PDF_LIMIT)
                 self.assertEqual(docket.case_name, native)
 
 
