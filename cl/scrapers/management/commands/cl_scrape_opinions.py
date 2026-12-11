@@ -1251,6 +1251,7 @@ class Command(ScraperCommand):
             return Command.qualified_archive_checkpoint(
                 matches.iterator(chunk_size=500), lookup_urls, expected,
                 court.pk, held_urls, missing_originals, captions,
+                reviewed_index_private_originals=getattr(site, "reviewed_index_private_originals", None),
             )
         checkpoint = {}
         public_files = {}
@@ -1358,7 +1359,8 @@ class Command(ScraperCommand):
 
     @staticmethod
     def qualified_archive_checkpoint(
-        matches, lookup_urls, expected, court_id, held_urls, missing_originals, captions=None
+        matches, lookup_urls, expected, court_id, held_urls, missing_originals,
+        captions=None, reviewed_index_private_originals=None,
     ):
         copies: dict[str, list[ArchiveOriginal]] = {}
         superseded: dict[int, tuple[str, int]] = {}
@@ -1371,10 +1373,15 @@ class Command(ScraperCommand):
                 # Apply the same court, docket, date and access checks before
                 # considering the superseded row for a current-edition link.
                 flags[4] = None
-            # Existing Delaware public opinions can carry the Library's index
-            # privacy marker. Checking their stored bytes must preserve it.
+            # Preserve the index privacy marker when rechecking stored bytes.
+            # Nineteenth Circuit receipts must bind the canonical URL and exact native original.
+            reviewed_private = (
+                court_id in {"flacirct19ind", "flacirct19mar", "flacirct19oke", "flacirct19stl"}
+                and stored_url == url
+                and (reviewed_index_private_originals or {}).get(url) == (pk, digest)
+            )
             private_since = flags[1] if (
-                court_id == "delsuperct" and docket == official
+                (court_id == "delsuperct" or reviewed_private) and docket == official
                 and flags[0] is True and flags[1] is not None
                 and flags[2:] == [False, None, None] and chars
             ) else None
