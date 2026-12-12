@@ -19,26 +19,45 @@ DOCKET_LINE = re.compile(
 CAPTION_END = re.compile(
     r"(?mi)^[ \t]*(?:Before\b|Per Curiam\b|ORDER\s*:)"
 )
+PAGE_ONE_STAMP = re.compile(
+    rf"\A[ \t\r\n]*Case:[ \t]+(?P<docket>{DOCKET.pattern})[ \t]+"
+    r"Document:[ \t]+[1-9]\d*(?:-[1-9]\d*)?[ \t]+Page:[ \t]+1[ \t]+"
+    r"Date Filed:[ \t]+(?P<date>\d{2}/\d{2}/\d{4})[ \t]*\r?\n"
+)
+OTHER_EDITION_SIGNAL = re.compile(
+    r"(?im)^[ \t]*Case:|\b(?:REVISED|AMENDED|FILED|CORRECTED)\b|"
+    r"\b(?:[a-z]{3,9}\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}/\d{1,2}/\d{2,4})\b"
+)
 
 
 def matches_case_cover(text, docket, filed):
     if not DOCKET.fullmatch(docket):
         return False
-    cover = "\n".join(text.split("\f", 3)[:3])[:7200]
-    end = CAPTION_END.search(cover)
-    if end is not None:
-        cover = cover[:end.start()]
+    pages = text[:7200].split("\f", 3)[:3]
+    cover = CAPTION_END.split("\n".join(pages), maxsplit=1)[0]
+    first_page = pages[0][:len(cover)]
+    stamp = PAGE_ONE_STAMP.match(first_page)
+    if stamp and stamp["date"] != filed.strftime("%m/%d/%Y"):
+        return False
+
+    day = rf"\b{filed:%B}\s+0?{filed.day}\s*,\s*{filed.year}\b"
+    if not re.search(day, cover, re.IGNORECASE):
+        # A stamp alone cannot prove the caption. Require the independent
+        # court and docket on page one and hold competing edition dates.
+        if not stamp or stamp["docket"] != docket:
+            return False
+        cover = first_page[stamp.end():]
+        if OTHER_EDITION_SIGNAL.search(cover):
+            return False
     words = " ".join(cover.split())
     dockets = {
         number
         for line in DOCKET_LINE.findall(cover)
         for number in DOCKET.findall(line)
     }
-    day = rf"\b{filed:%B}\s+0?{filed.day}\s*,\s*{filed.year}\b"
     return (
         "united states court of appeals for the fifth circuit" in words.casefold()
         and docket in dockets
-        and re.search(day, words, re.IGNORECASE) is not None
     )
 
 
