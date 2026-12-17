@@ -274,8 +274,12 @@ def perform_special_character_replacements(query_string: str) -> str:
     # Replace % (but not) by NOT
     query_string = re.sub(r" % ", " NOT ", query_string)
 
-    # Replace & by AND
-    query_string = re.sub(r" & ", " AND ", query_string)
+    # Keep quoted ampersands literal, including inside fielded phrases.
+    query_string = re.sub(
+        r'\\.|"(?:\\.|[^"\\])*"?| & ',
+        lambda match: " AND " if match[0] == " & " else match[0],
+        query_string,
+    )
 
     # Replace ! (root expander) at the beginning of words with * at the end.
     root_expander_pattern = r"(^|\s)!([a-zA-Z]+)"

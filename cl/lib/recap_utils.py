@@ -140,6 +140,30 @@ def is_doc_common_header(line: str) -> bool:
     return False
 
 
+# PDF operations such as spacing and pagination legitimately produce tabs,
+# carriage returns, line feeds and form feeds. Keep those out of this check.
+DAMAGED_PDF_TEXT = re.compile(r"[\x00-\x08\x0e-\x1f\x7f\ufffd]")
+
+
+def pdf_text_layer_is_damaged(content: str) -> bool:
+    """Identify systematic PDF decoding damage rather than sparse body text."""
+    minimum = max(8, (len(content) + 99) // 100)
+    for count, _ in enumerate(DAMAGED_PDF_TEXT.finditer(content), start=1):
+        if count >= minimum:
+            return True
+    return False
+
+
+def has_pdf_body_text(content: str) -> bool:
+    """Look for body text after removing filing stamps and page markers."""
+    return any(
+        any(character.isalpha() for character in line)
+        and not is_doc_common_header(line)
+        and not is_page_line(line)
+        for line in (item.strip() for item in content.splitlines())
+    )
+
+
 def needs_ocr(content, page_count: int | None = None) -> bool:
     """Determines if OCR is needed for a PACER PDF.
 
@@ -176,6 +200,9 @@ def needs_ocr(content, page_count: int | None = None) -> bool:
     Line 1
     Case: 08-9007   Document: 00115928542   Page: 2   Date Filed: 07/30/2009   Entry ID: 5364336
     Line 1
+
+    - PDF page separators: If the supplied page count agrees with the
+    extractor's form feed boundaries, a page without text requires OCR.
 
     - Character-per-page threshold: If `page_count` is provided,
     normalize the content (remove extra spaces/newlines) and divide the
@@ -225,17 +252,36 @@ def needs_ocr(content, page_count: int | None = None) -> bool:
             chars_in_line = len(cleaned_line)
             other_content_chars_count += chars_in_line
 
-    # end of document, close the trailing page
-    if (
-        in_page
-        and other_content_chars_count < settings.CHARS_THRESHOLD_OCR_PER_PAGE
-    ):
-        return True
-
-    # If page_count is provided, use it to evaluate whether the document
-    # requires OCR. If the average number of characters per page is less than
-    # CHARS_THRESHOLD_OCR_PER_PAGE, then OCR may be required.
+    pages = []
     if page_count is not None:
+        pages = content.split("\f")
+        # pdftotext can emit a closing separator after the last physical page.
+        if len(pages) == page_count + 1 and not pages[-1].strip():
+            pages.pop()
+
+    if in_page and other_content_chars_count < settings.CHARS_THRESHOLD_OCR_PER_PAGE:
+        # A footer on the last physical page can open a phantom next page.
+        # Ignore it only when the physical boundaries and body corroborate it.
+        corroborated_footer = (
+            other_content_chars_count == 0
+            and bool(pages)
+            and len(pages) == page_count
+            and bool(pages[-1].strip())
+            and is_page_line(pages[-1].strip().splitlines()[-1].strip())
+            and sum(
+                len("".join(line.split()))
+                for line in pages[-1].splitlines()
+                if not is_doc_common_header(line.strip())
+                and not is_page_line(line.strip())
+            ) >= settings.CHARS_THRESHOLD_OCR_PER_PAGE
+        )
+        if not corroborated_footer:
+            return True
+
+    # Retain the existing checks on physical blank pages and overall density.
+    if page_count is not None:
+        if len(pages) == page_count and any(not page.strip() for page in pages):
+            return True
         cleaned_content = "".join(content.split())
         avg_chars_per_page = len(cleaned_content) / max(page_count, 1)
         if avg_chars_per_page < settings.CHARS_THRESHOLD_OCR_PER_PAGE:
