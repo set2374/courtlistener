@@ -104,6 +104,7 @@ CAVC_RECENT_SOURCE = "juriscraper.opinions.united_states.federal_special.cavc_re
 NM_COURT_MEMORANDUM_SOURCE = "juriscraper.opinions.united_states.state.nmctapp_court_memorandum"
 CA10_ARCHIVE_SOURCE = "juriscraper.opinions.united_states.federal_appellate.ca10_archive"
 QUALIFIED_ARCHIVE_PDF_MAX_BYTES = 16 * 1024 * 1024
+LARGE_ARCHIVE_WITNESS_MAX_BYTES = 25_000_000
 ARCHIVE_PDF_HEADER_BYTES = 512
 
 
@@ -1347,7 +1348,7 @@ class Command(ScraperCommand):
                     or docket_blocked is not False or docket_date is not None
                     or main_version is not None
                     or not Command.stored_archive_digest_matches(
-                        path, digest, limit=25_000_000,
+                        path, digest, limit=LARGE_ARCHIVE_WITNESS_MAX_BYTES,
                         sha256_digest=reviewed_sha256,
                     )
                 ):
@@ -1594,6 +1595,12 @@ class Command(ScraperCommand):
         )
 
     @staticmethod
+    def archive_original_byte_limit(path: str) -> int:
+        if path.startswith("recap/"):
+            return LARGE_ARCHIVE_WITNESS_MAX_BYTES
+        return QUALIFIED_ARCHIVE_PDF_MAX_BYTES
+
+    @staticmethod
     def restore_archive_original(originals, content):
         digest = sha1(content)
         if (
@@ -1602,11 +1609,15 @@ class Command(ScraperCommand):
         ):
             raise InvalidDocumentError("Publisher bytes differ from the recorded native original")
         paths = Command.check_archive_original_paths(originals, digest)
+        if any(len(content) > Command.archive_original_byte_limit(path) for path in paths):
+            raise InvalidDocumentError("Publisher original exceeds the qualified archive size limit")
         for path in sorted(paths):
             if not default_storage.exists(path):
                 if default_storage.save(path, ContentFile(content)) != path:
                     raise InvalidDocumentError("Native storage could not restore the original path")
-            if not Command.stored_archive_digest_matches(path, digest):
+            if not Command.stored_archive_digest_matches(
+                path, digest, limit=Command.archive_original_byte_limit(path)
+            ):
                 raise InvalidDocumentError("Restored original digest does not match publisher bytes")
         return min(originals, key=lambda row: (not row.text_chars, row.pk))
 
@@ -1687,7 +1698,9 @@ class Command(ScraperCommand):
                 or blocked is not (blocked_day is not None) or status != "Unpublished"
                 or source != ClusterSources.COURT_WEBSITE or main_version is not None
                 or not path or witness[0] != digest
-                or not Command.stored_archive_digest_matches(path, digest, limit=25_000_000, sha256_digest=witness[1])
+                or not Command.stored_archive_digest_matches(
+                    path, digest, limit=LARGE_ARCHIVE_WITNESS_MAX_BYTES, sha256_digest=witness[1]
+                )
             ):
                 return False
             used_urls.add(locator)

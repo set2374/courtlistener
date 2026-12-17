@@ -17,7 +17,6 @@ from juriscraper.lib.exceptions import InvalidDocumentError
 
 from cl.scrapers.management.commands.cl_scrape_opinions import (
     ARCHIVE_PDF_HEADER_BYTES,
-    QUALIFIED_ARCHIVE_PDF_MAX_BYTES,
     ArchiveOriginal,
     Command as OpinionScraper,
 )
@@ -70,6 +69,7 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
             or docket_date is not None or main_version is not None):
         return "held"
     original = ArchiveOriginal(opinion_id, digest, path, None, date_blocked)
+    limit = OpinionScraper.archive_original_byte_limit(path)
     try:
         if is_federal_archive:
             OpinionScraper.check_archive_original_paths([original], digest)
@@ -78,17 +78,17 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
                 matches_header = OpinionScraper.archive_pdf_header_matches(
                     [original], stored.read(ARCHIVE_PDF_HEADER_BYTES),
                 )
-            if matches_header and OpinionScraper.stored_archive_digest_matches(path, digest):
+            if matches_header and OpinionScraper.stored_archive_digest_matches(path, digest, limit=limit):
                 return "already_present"
             return "existing_digest_mismatch"
         if verify_only:
             return "awaiting_verified_original"
         response = s3.get_object(Bucket=bucket, Key=path)
         with closing(response["Body"]) as body:
-            if response["ContentLength"] > QUALIFIED_ARCHIVE_PDF_MAX_BYTES:
+            if response["ContentLength"] > limit:
                 return "object_too_large"
-            content = body.read(QUALIFIED_ARCHIVE_PDF_MAX_BYTES + 1)
-        if len(content) > QUALIFIED_ARCHIVE_PDF_MAX_BYTES:
+            content = body.read(limit + 1)
+        if len(content) > limit:
             return "object_too_large"
     except InvalidDocumentError:
         return "native_guard_refused"
