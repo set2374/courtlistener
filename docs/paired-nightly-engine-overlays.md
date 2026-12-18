@@ -30,3 +30,28 @@ Root-Cause Review:
 - Fix strategy: Reuse native archive validation and atomically write the verified publisher bytes to their recorded path. Preserve source, opinion, docket and index metadata.
 - Regression test: The EX131 isolated PostgreSQL fixture rehearse-exact-paired-native-restoration.py exercises the paired command and controller. Regression cases cover restoration, rerun of present files, verification without source reads, a path owned by a docket document, restricted docket families, changed digests and unsupported paths.
 - Blast radius: The eight engine files listed in the paired manifest define the overlay. Retain the validated preimages and apply or reverse the set while the existing writers are serialized.
+
+## Connecticut Board companion checkpoint
+
+The existing publisher-original checkpoint also supports reviewed archive PDF listings backed by a previously stored HTML edition. The native scraper supplies a protected receipt with the exact revisioned publisher PDF URL, reviewed HTML URL, docket, decision date, stored HTML digests and publisher PDF digest. The controller checks the saved original, identity and existing access state and audits the PDF digest on publisher rechecks. An absent or mismatched witness follows the normal original verification path.
+
+The targeted native scraper and controller tests passed on isolated EX131. A separately read-only production checkpoint reconciled 113 of 113 reviewed archive entries, including all 113 publisher audit digests, with zero holds.
+
+Native-Code-First Review:
+
+- Need: Recognize reviewed Board PDF listings backed by a previously stored HTML edition.
+- Search: Native `published_original_checkpoint`, `stored_archive_digest_matches`, and current Board companion support in `cl_scrape_opinions.py`, plus the installed native scraper package and deployed engine modules on EX131.
+- Native option: The existing publisher checkpoint verifies the stored original, dated docket identity, access state and reviewed digests.
+- Gap: The archive source was excluded from the current Board's existing companion mechanism.
+- Decision: Extend that source eligibility under the same native checkpoint and publisher audit digest contract.
+- Duplication check: No additional database, original store, network transport or indexer exists in this change.
+
+Root-Cause Review:
+
+- Symptom: The national sweep repeatedly treats archive listings as missing although the reviewed decision is already available through the Library reader.
+- Root cause: The source identity invariant in the archive scraper and controller lacks the inverse reviewed companion identity mapping from revisioned PDF listings to stored HTML originals.
+- Evidence: 113 exact source and stored digests, dated docket matches, bidirectional source text comparison and authenticated reader readbacks. The read-only candidate checkpoint verified all 113 entries with zero holds.
+- Scope: The affected class is reviewed Connecticut Board archive PDF and HTML companion pairs. Wrong source, date, original digest, docket or access metadata still fails the native guard.
+- Fix strategy: Repair the publisher source identity invariant by reusing the existing reviewed companion callback and preserve the publisher recheck digest for the revisioned original.
+- Regression test: Isolated EX131 native scraper test suite (23 tests) and two controller unit tests including mismatched identity and access counterexamples. Read-only production verification of every reviewed pair.
+- Blast radius: The native archive checkpoint and its optional protected receipt. Reverse the paired controller/scraper revision under the existing writer lock if the next sweep fails; no stored opinions need to be removed.

@@ -98,6 +98,7 @@ DELAWARE_CCLD = re.compile(
 MICHIGAN_CATALOGUE = "juriscraper.opinions.united_states.state.michigan_business_catalogue"
 LEHIGH_SOURCE = "juriscraper.opinions.united_states.state.pactcompllehigh"
 CONNECTICUT_BOARD_SOURCE = "juriscraper.opinions.united_states.state.connworkcompcom"
+CONNECTICUT_BOARD_ARCHIVE_SOURCE = f"{CONNECTICUT_BOARD_SOURCE}_archive"
 LEHIGH_ORIGINAL = re.compile(r"https://www[.]lccpa[.]org/opinions/PDFs/OPS[0-9]{2}/LCCPA_OP_[0-9]+[.]pdf")
 CA4_SOURCE = "juriscraper.opinions.united_states.federal_appellate.ca4"
 CAVC_RECENT_SOURCE = "juriscraper.opinions.united_states.federal_special.cavc_recent"
@@ -870,7 +871,10 @@ class Command(ScraperCommand):
             checkpoint_options = {"puerto_rico_ledger": puerto_rico_ledger}
             if linked_archive:
                 checkpoint_options.update(linked_archive=True, held_urls=checkpoint_holds)
-                if audit_originals and site.court_id == CONNECTICUT_BOARD_SOURCE:
+                if (
+                    audit_originals and site.court_id == CONNECTICUT_BOARD_SOURCE
+                    or site.court_id == CONNECTICUT_BOARD_ARCHIVE_SOURCE
+                ):
                     checkpoint_options["companion_audit_digests"] = companion_audit_digests
             if qualified_archive:
                 checkpoint_options["held_urls"] = checkpoint_holds
@@ -1299,7 +1303,7 @@ class Command(ScraperCommand):
             getattr(site, "publisher_checkpoint_companion", None)
             if companion_audit_digests is not None
             and court.pk == "connworkcompcom"
-            and site.court_id == CONNECTICUT_BOARD_SOURCE
+            and site.court_id in {CONNECTICUT_BOARD_SOURCE, CONNECTICUT_BOARD_ARCHIVE_SOURCE}
             else None
         )
         for row in matches.iterator(chunk_size=500):
@@ -1327,12 +1331,12 @@ class Command(ScraperCommand):
                     )
                 elif court.pk == "connworkcompcom" and callable(publisher_matches):
                     allowed_identity = (status, source) == ("Unknown", ClusterSources.COURT_WEBSITE)
-                companion_html_sha256 = None
+                companion_publisher_sha256 = None
                 if callable(publisher_companion) and stored_url != url:
                     witness = publisher_companion(url, stored_url)
                     allowed_identity = False
                     if witness is not None:
-                        reviewed_sha1, reviewed_sha256, companion_html_sha256 = witness
+                        reviewed_sha1, reviewed_sha256, companion_publisher_sha256 = witness
                         allowed_identity = (
                             status == "Unknown"
                             and source in {ClusterSources.COURT_WEBSITE, ClusterSources.MANUAL_INPUT}
@@ -1370,8 +1374,8 @@ class Command(ScraperCommand):
                         held_urls.add(url)
                         continue
                 checkpoint[url] = pk, digest, chars
-                if companion_html_sha256 is not None:
-                    companion_audit_digests[url] = companion_html_sha256
+                if companion_publisher_sha256 is not None:
+                    companion_audit_digests[url] = companion_publisher_sha256
                 continue
             if (
                 court_id != court.pk

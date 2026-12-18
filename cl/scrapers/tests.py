@@ -3001,3 +3001,71 @@ class AccountSubscriptionIncludeTest(TestCase):
         self.assertEqual(
             self.subscription.last_subscription, date(2025, 3, 15)
         )
+
+
+class ConnecticutArchiveCompanionCheckpointTest(SimpleTestCase):
+    """A source-verified HTML opinion can witness its public PDF edition."""
+
+    def checkpoint(self, *, digest="1" * 40, docket_blocked=False, matching_identity=True):
+        from types import SimpleNamespace
+
+        original = "https://portal.ct.gov/wcc/-/media/wcc/crb-opinions/2025/6545crb.pdf?rev=example&hash=example"
+        companion = "https://portal.ct.gov/wcc/knowledge-base/articles/crb-opinions/2025/6545crb"
+        docket = "6545 CRB-5-24-6"
+        filed = date(2025, 5, 27)
+
+        class Site:
+            court_id = cl_scrape_opinions.CONNECTICUT_BOARD_ARCHIVE_SOURCE
+
+            def __iter__(self):
+                return iter([{"download_urls": original, "docket_numbers": docket, "case_dates": filed}])
+
+            def publisher_original_aliases(self, url):
+                return (companion,) if url == original else ()
+
+            def publisher_checkpoint_companion(self, url, stored_url):
+                if (url, stored_url) == (original, companion):
+                    return "1" * 40, "2" * 64, "3" * 64
+                return None
+
+            def publisher_checkpoint_sha256(self, url):
+                return "3" * 64
+
+            def publisher_checkpoint_matches(self, url, number, day):
+                return matching_identity and (url, number, day) == (original, docket, filed)
+
+        command = cl_scrape_opinions.Command
+        queryset = MagicMock()
+        queryset.annotate.return_value.values_list.return_value.iterator.return_value = iter([
+            (companion, "connworkcompcom", docket, filed, 123, digest, "public.txt", 2500,
+             True, filed, docket_blocked, None, None, "Unknown", ClusterSources.COURT_WEBSITE)
+        ])
+        held_urls = set()
+        audit = {}
+        with (
+            patch.object(Opinion.objects, "filter", return_value=queryset),
+            patch.object(command, "stored_archive_digest_matches", return_value=True) as stored,
+        ):
+            result = command.published_original_checkpoint(
+                Site(), SimpleNamespace(pk="connworkcompcom"), linked_archive=True,
+                held_urls=held_urls, companion_audit_digests=audit,
+            )
+        return original, result, held_urls, audit, stored
+
+    def test_archive_companion_verifies_stored_html_and_audits_pdf(self):
+        url, result, held, audit, stored = self.checkpoint()
+        self.assertEqual(result, {url: (123, "1" * 40, 2500)})
+        self.assertEqual(audit, {url: "3" * 64})
+        self.assertEqual(held, set())
+        self.assertEqual(stored.call_args.kwargs["sha256_digest"], "2" * 64)
+
+    def test_archive_companion_preserves_identity_and_access_checks(self):
+        for changes in (
+            {"digest": "4" * 40}, {"docket_blocked": True},
+            {"matching_identity": False},
+        ):
+            with self.subTest(changes=changes):
+                url, result, held, audit, _ = self.checkpoint(**changes)
+                self.assertEqual(result, {})
+                self.assertEqual(held, {url})
+                self.assertEqual(audit, {})
