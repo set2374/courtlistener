@@ -1,0 +1,33 @@
+# Exact provider originals for superseded opinion editions
+
+The installed provider original restoration command rejected any record with a main-version pointer before checking its source bytes. The December 18 committed pending queue contained 1,264 originals. The native readback identified 1,202 superseded records with a current root in the same cluster, an unrestricted docket, and a distinct original path. A historical edition's exact original can be conserved while search serves the current opinion.
+
+Reuse the existing provider original command, native PDF header, federal archive path, byte limit and stored digest checks. For a version, verify that the parent is a current root of the same cluster with a different source path, and repeat the exact reference and lineage checks before restoring the bytes using the storage operation already used for HTML originals. Existing root PDF behavior remains unchanged. Shared paths with conflicting digest, nested or ambiguous lineage and restricted dockets stay held. No opinion rows, access flags, version relationships, indexes or vectors are changed by this command.
+
+Regression coverage exercises distinct-path original restoration and idempotent verification, parent file preservation, crawler metadata, ambiguous linkage, shared-path digest conflicts, changes during download, invalid source digest, and the native federal archive guard.
+
+Native-Code-First Review:
+- Need: preserve exact previously published version originals in the existing source storage.
+- Search: inspected cl/scrapers/management/commands/cl_restore_provider_originals.py:56 and the installed native cl/scrapers/management/commands/cl_scrape_opinions.py:1547 and :1604 in the EX131 Django engine. Checked the installed Django FileSystemStorage and native provider object SDK path through the isolated fixture and tested the existing source native guard.
+- Native option: reuse existing native provider fetching, source verification and archive byte storage checks.
+- Gap: the native current-edition path rejects historical version relations before original recovery.
+- Decision: extend only the existing provider recovery command to qualify exact version lineage and use its existing guarded storage operation.
+- Duplication check: no separate source fetcher, storage scheme, indexer or version manager.
+
+Root-Cause Review:
+- Symptom: 1,202 public distinct-path historical versions are held before source verification.
+- Root cause: the original reference invariant in cl/scrapers/management/commands/cl_restore_provider_originals.py assumed all source paths belong exclusively to current opinion rows, although the native version model preserves older editions.
+- Evidence: cl/scrapers/management/commands/cl_restore_provider_originals.py:56; the production provider-original-continuation-dec18.9jzhswuk/batch.C37CnXde/provider-original-restore.json receipt shows 1,257 holds after deferred candidates are exhausted, and the actual source SQL identifies 1,202 same-cluster current-root distinct paths.
+- Scope: the affected class is every exact provider PDF and HTML version path with a current same-cluster root; the bounded counterexamples are restricted dockets, conflicting digests, shared parent paths and version chains.
+- Fix strategy: qualify ancestry and compare all source references before using the native guarded source storage path.
+- Regression test: cl/scrapers/test_provider_original_versions.py::test_distinct_version_original_restores_without_modifying_parent and test_ambiguous_lineage_or_restricted_docket_is_held, plus the isolated native database and storage test fixture covering distinct PDF and HTML versions and unchanged current roots.
+- Blast radius: provider original restoration only. Existing current-edition native archive checks and all version, search and vector state remain conserved.
+
+```root-cause
+Symptom: Public superseded originals remain pending because their rows have main-version pointers.
+Reproduction: The committed native queue and exact SQL lineage identify 1,202 eligible distinct paths.
+Source: cl/scrapers/management/commands/cl_restore_provider_originals.py.
+Why: Original recovery conflated a native version relation with a path that cannot be restored.
+Fix: Validate current same-cluster ancestry and a distinct path, then reuse native exact source byte checks.
+Generalization: Ambiguous lineage, wrong digests, a shared parent path and restricted dockets remain held.
+```

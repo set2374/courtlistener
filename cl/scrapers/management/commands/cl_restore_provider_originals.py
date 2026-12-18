@@ -57,17 +57,27 @@ def verified_original_references(opinion_id, path, digest):
     references = list(Opinion.objects.filter(local_path=path).values_list(
         "pk", "sha1", "cluster__blocked", "cluster__date_blocked",
         "cluster__docket__blocked", "cluster__docket__date_blocked", "main_version_id",
+        "cluster_id", "main_version__cluster_id", "main_version__main_version_id",
+        "main_version__local_path",
     ))
     if (not any(row[:2] == (opinion_id, digest) for row in references)
             or any(row[1] != digest for row in references)):
-        return "identity_unverified", []
+        return "identity_unverified", [], {}
     originals = []
-    for pk, _, blocked, date_blocked, docket_blocked, docket_date, main_version in references:
+    versions = {}
+    for (pk, _, blocked, date_blocked, docket_blocked, docket_date, main_version,
+         cluster_id, parent_cluster, parent_version, parent_path) in references:
         if (blocked != (date_blocked is not None) or docket_blocked is not False
-                or docket_date is not None or main_version is not None):
-            return "held", []
+                or docket_date is not None):
+            return "held", [], {}
+        if main_version is not None and (
+            parent_cluster != cluster_id or parent_version is not None
+            or not parent_path or parent_path == path
+        ):
+            return "held", [], {}
         originals.append(ArchiveOriginal(pk, digest, path, None, date_blocked))
-    return None, originals
+        versions[pk] = main_version
+    return None, originals, versions
 
 
 def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False):
@@ -78,13 +88,18 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
         return "unsupported_path"
     if not re.fullmatch(r"[0-9a-f]{40}", digest):
         return "unverified_digest"
-    status, originals = verified_original_references(opinion_id, path, digest)
+    status, originals, versions = verified_original_references(opinion_id, path, digest)
     if status:
         return status
+    versioned = any(parent is not None for parent in versions.values())
     limit = OpinionScraper.archive_original_byte_limit(path)
     try:
         if is_federal_archive:
-            OpinionScraper.check_archive_original_paths(originals, digest)
+            if versioned:
+                if not OpinionScraper.is_federal_archive_original(path, originals):
+                    return "native_guard_refused"
+            else:
+                OpinionScraper.check_archive_original_paths(originals, digest)
         if default_storage.exists(path):
             with default_storage.open(path, "rb") as stored:
                 if is_html:
@@ -113,12 +128,23 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
         return "storage_failed"
 
     try:
-        if is_html:
-            if sha1(content) != digest or get_extension(content) != ".html":
+        if is_html or versioned:
+            # Historical versions retain their own exact original path and bytes.
+            # The active-edition archive helper requires current opinion rows;
+            # reuse its header, size and digest checks with the HTML path's
+            # existing guarded storage operation for a verified version.
+            matches_header = (
+                get_extension(content) == ".html" if is_html
+                else OpinionScraper.archive_pdf_header_matches(originals, content)
+            )
+            if sha1(content) != digest or not matches_header:
                 return "native_guard_refused"
-            status, refreshed = verified_original_references(opinion_id, path, digest)
-            if status or {(r.pk, r.index_private_since) for r in refreshed} != {(r.pk, r.index_private_since) for r in originals}:
+            status, refreshed, refreshed_versions = verified_original_references(opinion_id, path, digest)
+            if (status or refreshed_versions != versions
+                    or set(refreshed) != set(originals)):
                 return status or "identity_unverified"
+            if is_federal_archive and not OpinionScraper.is_federal_archive_original(path, refreshed):
+                return "native_guard_refused"
             if not default_storage.exists(path):
                 if default_storage.save(path, ContentFile(content)) != path:
                     return "native_guard_refused"
