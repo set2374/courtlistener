@@ -112,8 +112,9 @@ def verified_federal_source_original(path, originals, *, docket_index_flagged=Fa
     source = opinion.cluster.source
     merged_version = opinion.main_version_id is not None and source != ClusterSources.RECAP
     flagged_docket = docket_index_flagged and docket.blocked and docket.date_blocked is not None
-    if (not (merged_version or flagged_docket) or ClusterSources.RECAP not in source
-            or docket.court.jurisdiction != Court.FEDERAL_DISTRICT
+    bankruptcy = docket.court.jurisdiction == Court.FEDERAL_BANKRUPTCY
+    if (not (merged_version or flagged_docket or bankruptcy) or ClusterSources.RECAP not in source
+            or docket.court.jurisdiction not in (Court.FEDERAL_DISTRICT, Court.FEDERAL_BANKRUPTCY)
             or not re.fullmatch(r"[1-9][0-9]*", docket.pacer_case_id or "")):
         return False
     bucket = get_bucket_name(docket.court_id, docket.pacer_case_id)
@@ -161,11 +162,14 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
         return status
     versioned = any(parent is not None for parent, _, _, _ in versions.values())
     docket_index_flagged = any(blocked for _, blocked, _, _ in versions.values())
+    bankruptcy_archive = is_federal_archive and Opinion.objects.filter(
+        pk=opinion_id, cluster__docket__court__jurisdiction=Court.FEDERAL_BANKRUPTCY,
+    ).exists()
     limit = (LARGE_ARCHIVE_WITNESS_MAX_BYTES if is_pdf and versioned
              else OpinionScraper.archive_original_byte_limit(path))
     try:
         if is_federal_archive:
-            if versioned or docket_index_flagged:
+            if versioned or docket_index_flagged or bankruptcy_archive:
                 if not verified_federal_source_original(path, originals, docket_index_flagged=docket_index_flagged):
                     return "native_guard_refused"
             else:
@@ -201,7 +205,7 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
         return "storage_failed"
 
     try:
-        if is_html or versioned or docket_index_flagged:
+        if is_html or versioned or docket_index_flagged or bankruptcy_archive:
             # Historical versions retain their own exact original path and bytes.
             # The active-edition archive helper requires current opinion rows;
             # reuse its header, size and digest checks with the HTML path's

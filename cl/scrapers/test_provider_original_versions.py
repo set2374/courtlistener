@@ -226,3 +226,24 @@ class ProviderVersionOriginalTest(TestCase):
             aliases.return_value.filter.return_value.exists.return_value = False
             documents.return_value.exists.return_value = True
             self.assertFalse(recovery.verified_federal_source_original(path, originals, docket_index_flagged=True))
+
+    def test_bankruptcy_original_requires_exact_canonical_public_archive(self):
+        docket = SimpleNamespace(court_id="nysb", pacer_case_id="12345", blocked=False, date_blocked=None,
+                                 court=SimpleNamespace(jurisdiction=recovery.Court.FEDERAL_BANKRUPTCY))
+        opinion = SimpleNamespace(main_version_id=None, cluster=SimpleNamespace(source="G", docket=docket))
+        path = "recap/gov.uscourts.nysb.12345/gov.uscourts.nysb.12345.17.0.pdf"
+        originals = [SimpleNamespace(pk=21)]
+        with (mock.patch.object(recovery.OpinionScraper, "is_federal_archive_original", return_value=False),
+              mock.patch.object(recovery.Opinion.objects, "select_related") as select,
+              mock.patch.object(recovery.Docket.objects, "filter") as aliases,
+              mock.patch.object(recovery.RECAPDocument.objects, "filter") as docs):
+            select.return_value.filter.return_value.first.return_value = opinion
+            aliases.return_value.filter.return_value.exists.return_value = False
+            docs.return_value.exists.return_value = False
+            self.assertTrue(recovery.verified_federal_source_original(path, originals))
+            self.assertFalse(recovery.verified_federal_source_original(path.replace("12345", "12346"), originals))
+            docket.court.jurisdiction = recovery.Court.FEDERAL_DISTRICT
+            self.assertFalse(recovery.verified_federal_source_original(path, originals))
+            docket.court.jurisdiction = recovery.Court.FEDERAL_BANKRUPTCY
+            docs.return_value.exists.return_value = True
+            self.assertFalse(recovery.verified_federal_source_original(path, originals))
