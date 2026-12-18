@@ -126,7 +126,9 @@ def anonymize(s: str) -> tuple[str, bool]:
       https://rion.io/2013/09/10/validating-social-security-numbers-through-regular-expressions-2/
     """
     ssn_re = re.compile(r"\b(\d{3}-\d{2}-\d{4})\b", flags=re.VERBOSE)
-    ein_re = re.compile(r"\b(\d{2}-\d{7})\b")
+    # Connecticut civil docket numbers contain an EIN-shaped suffix, e.g.
+    # UWY-CV-24-1234567-S. Preserve the number in its explicit CV docket context.
+    ein_re = re.compile(r"(?<!\bCV-)\b(\d{2}-\d{7})\b", flags=re.IGNORECASE)
     a_number_re = re.compile(r"\b(A\d{8,9})\b")
     s, ssn_count = re.subn(ssn_re, r"XXX-XX-XXXX", s)
     s, ien_count = re.subn(ein_re, r"XX-XXXXXXX", s)

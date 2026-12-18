@@ -359,6 +359,25 @@ class TestStringUtils(SimpleTestCase):
             ("Term XXX-XX-XXXX Term XXX-XX-XXXX Term", True),
         )
 
+    def test_anonymize_preserves_connecticut_civil_dockets(self) -> None:
+        for docket in (
+            "UWY-CV-24-1234567-S",
+            "FBT-CV-24-1234567-S",
+            "CV-24-1234567",
+            "cv-24-1234567-s",
+        ):
+            with self.subTest(docket=docket):
+                self.assertEqual(anonymize(docket), (docket, False))
+                self.assertEqual(
+                    anonymize(f"Docket No. {docket}; EIN 12-3456789"),
+                    (f"Docket No. {docket}; EIN XX-XXXXXXX", True),
+                )
+
+        self.assertEqual(
+            anonymize("EIN 12-3456789; SSN 123-45-6789; A12345678"),
+            ("EIN XX-XXXXXXX; SSN XXX-XX-XXXX; AXXXXXXXX", True),
+        )
+
     def test_dash_handling(self) -> None:
         """Can we convert dashes nicely?"""
         tests = {
