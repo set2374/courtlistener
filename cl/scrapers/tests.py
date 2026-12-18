@@ -543,11 +543,12 @@ class IngestionTest(TestCase):
             "page_count": 2,
             "extracted_by_ocr": False,
         }
-        recovered = "The Court orders the parties to comply.\nSO ORDERED.\nUnited States District Judge."
+        recovered = "The Court orders the parties to comply.\fSO ORDERED.\nUnited States District Judge."
         microservice_mock.side_effect = [
             httpx.Response(200, json=ordinary),
             httpx.Response(200, json=ordinary),
-            httpx.Response(200, json={"content": recovered, "extracted_by_ocr": True}),
+            httpx.Response(200, json={"content": recovered, "extracted_by_ocr": True,
+                                      "opinion_body_recovery": True, "page_count": 2}),
         ]
         extract_opinion_content(self.pdf_opinion.pk, ocr_available=True,
                                 extract_metadata=False, assess_pdf_text_density=True)
@@ -557,6 +558,41 @@ class IngestionTest(TestCase):
         self.assertTrue(self.pdf_opinion.extracted_by_ocr)
         self.assertEqual([call.kwargs["service"] for call in microservice_mock.call_args_list],
                          ["document-extract", "document-extract-ocr", "recap-extract"])
+
+    @mock.patch("cl.scrapers.tasks.microservice", new_callable=mock.AsyncMock)
+    def test_physical_recovery_checks_source_page_proof(self, microservice_mock) -> None:
+        initial = {"content": "An original body that does not disclose its second page.",
+                   "err": "", "page_count": 2, "extracted_by_ocr": False}
+        body = "The Court issues its decision.\fThe signed order is filed."
+        verified = {"content": body, "page_count": 2, "extracted_by_ocr": False,
+                    "opinion_body_recovery": True}
+        for response in (
+            {**verified, "opinion_body_recovery": False},
+            {**verified, "page_count": 3},
+            {**verified, "content": "One page only."},
+            {**verified, "content": body + "\x01"},
+            {**verified, "content": body + "(cid:17)"},
+        ):
+            with self.subTest(response=response):
+                microservice_mock.reset_mock()
+                microservice_mock.side_effect = [httpx.Response(200, json=initial),
+                                                 httpx.Response(200, json=response)]
+                extract_opinion_content(self.pdf_opinion.pk, ocr_available=True,
+                                        extract_metadata=False, assess_pdf_text_density=True,
+                                        recover_visible_pdf_body=True)
+                self.pdf_opinion.refresh_from_db()
+                self.assertEqual(self.pdf_opinion.plain_text, "")
+                self.assertEqual(microservice_mock.call_args.kwargs["params"],
+                                 {"opinion_body_recovery": True})
+        microservice_mock.side_effect = [httpx.Response(200, json=initial),
+                                         httpx.Response(200, json=verified)]
+        extract_opinion_content(self.pdf_opinion.pk, ocr_available=True,
+                                extract_metadata=False, assess_pdf_text_density=True,
+                                recover_visible_pdf_body=True)
+        self.pdf_opinion.refresh_from_db()
+        self.assertEqual(self.pdf_opinion.plain_text, body)
+        self.assertEqual(self.pdf_opinion.page_count, 2)
+        self.assertFalse(self.pdf_opinion.extracted_by_ocr)
 
     def test_html_content_extraction(self) -> None:
         """Can we ingest an html file?"""

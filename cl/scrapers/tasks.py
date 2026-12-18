@@ -39,6 +39,7 @@ from cl.lib.pacer import map_cl_to_pacer_id
 from cl.lib.pacer_session import ProxyPacerSession, get_or_cache_pacer_cookies
 from cl.lib.privacy_tools import anonymize, set_blocked_status
 from cl.lib.recap_utils import (
+    DAMAGED_PDF_TEXT,
     has_pdf_body_text,
     needs_ocr,
     pdf_text_layer_is_damaged,
@@ -138,6 +139,7 @@ def extract_opinion_content(
     percolate_opinion: bool = False,
     extract_metadata: bool = True,
     assess_pdf_text_density: bool = False,
+    recover_visible_pdf_body: bool = False,
 ) -> None:
     """
     Given an opinion PK, we extract it, sniffing its extension, then store its
@@ -177,6 +179,8 @@ def extract_opinion_content(
     opinion text. Disable this when the existing docket metadata is authoritative.
     :param assess_pdf_text_density: Use the extractor's page count when checking
     publisher PDFs for an incomplete embedded text layer.
+    :param recover_visible_pdf_body: Force exact physical-page recovery of a
+    publisher PDF when its existing body has failed independent source verification.
     """
 
     opinion = Opinion.objects.get(pk=pk)
@@ -221,9 +225,15 @@ def extract_opinion_content(
     page_count = data.get("page_count") if assess_pdf_text_density else None
     is_pdf = local_path_is_pdf or download_url_is_pdf
     check_pdf_body = assess_pdf_text_density and is_pdf
-    damaged_text_layer = check_pdf_body and pdf_text_layer_is_damaged(content)
+    def damaged_visible_body(body):
+        return bool(DAMAGED_PDF_TEXT.search(body) or "(cid:" in body)
+
+    damaged_text_layer = check_pdf_body and (
+        pdf_text_layer_is_damaged(content) or damaged_visible_body(content)
+    )
+    force_visible_recovery = check_pdf_body and recover_visible_pdf_body
     requires_ocr = is_pdf and (ocr_available or check_pdf_body) and (
-        damaged_text_layer or needs_ocr(content, page_count=page_count)
+        force_visible_recovery or damaged_text_layer or needs_ocr(content, page_count=page_count)
     )
     verify_recovery = check_pdf_body and requires_ocr
     if verify_recovery and not ocr_available:
@@ -242,8 +252,9 @@ def extract_opinion_content(
 
     if ocr_available and requires_ocr:
         # The normal extractor can repeat a damaged embedded text layer.
-        service = "recap-extract" if damaged_text_layer else "document-extract-ocr"
-        params = {} if damaged_text_layer else {"ocr_available": ocr_available}
+        physical_recovery = verify_recovery and (force_visible_recovery or damaged_text_layer)
+        service = "recap-extract" if physical_recovery else "document-extract-ocr"
+        params = {"opinion_body_recovery": True} if physical_recovery else {"ocr_available": ocr_available}
         response = request_pdf_recovery(service, params)
         if response.is_success and not verify_recovery:
             content = response.json()["content"]
@@ -256,38 +267,46 @@ def extract_opinion_content(
             except ValueError:
                 return None
 
-        def recovered_body_is_valid(recovered):
+        def recovered_body_is_valid(recovered, physical=False):
             if not isinstance(recovered, dict):
                 return False
             body = recovered.get("content")
             recovered_pages = recovered.get("page_count")
-            return (
-                isinstance(body, str)
-                and not recovered.get("err")
-                and recovered.get("extracted_by_ocr") is True
-                and (
-                    recovered_pages is None
-                    or (type(recovered_pages) is int and recovered_pages >= 1
-                        and (page_count is None or recovered_pages == page_count))
+            if (
+                not isinstance(body, str) or recovered.get("err")
+                or damaged_visible_body(body) or not has_pdf_body_text(body)
+            ):
+                return False
+            if physical:
+                return (
+                    recovered.get("opinion_body_recovery") is True
+                    and type(recovered.get("extracted_by_ocr")) is bool
+                    and type(recovered_pages) is int and recovered_pages >= 1
+                    and (page_count is None or recovered_pages == page_count)
+                    and len(body.split("\f")) == recovered_pages
                 )
-                and not pdf_text_layer_is_damaged(body)
-                and has_pdf_body_text(body)
+            return (
+                recovered.get("extracted_by_ocr") is True
+                and (recovered_pages is None or (
+                    type(recovered_pages) is int and recovered_pages >= 1
+                    and (page_count is None or recovered_pages == page_count)
+                ))
             )
 
         recovered = recovery_body(response)
         if service == "document-extract-ocr" and not recovered_body_is_valid(recovered):
-            # Doctor can try OCR and still choose the ordinary embedded layer
-            # for a mixed PDF. The existing per-page RECAP extractor can recover
-            # sparse signature pages without replacing the publisher original.
-            response = request_pdf_recovery("recap-extract", {})
+            # A mixed publisher PDF can retain an incomplete embedded layer after ordinary OCR.
+            # The reviewed physical-page response proves the page boundary and recovery method.
+            physical_recovery = True
+            response = request_pdf_recovery("recap-extract", {"opinion_body_recovery": True})
             recovered = recovery_body(response)
-        if not recovered_body_is_valid(recovered):
+        if not recovered_body_is_valid(recovered, physical_recovery):
             logger.error("Native OCR did not recover the opinion body", extra={"opinion_id": opinion.pk})
             return
         content = recovered["content"]
         physical_pages = page_count if page_count is not None else recovered.get("page_count")
         data = {**data, "err": "", "page_count": physical_pages}
-        extracted_by_ocr = True
+        extracted_by_ocr = recovered["extracted_by_ocr"]
     else:
         data = response.json()
 
