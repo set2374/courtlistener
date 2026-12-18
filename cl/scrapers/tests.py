@@ -533,6 +533,31 @@ class IngestionTest(TestCase):
         pdf_opinion.refresh_from_db()
         self.assertIn("tarrant", pdf_opinion.plain_text.lower())
 
+    @mock.patch("cl.scrapers.tasks.microservice", new_callable=mock.AsyncMock)
+    def test_mixed_pdf_uses_secondary_native_ocr(self, microservice_mock) -> None:
+        ordinary = {
+            "content": "Case: 4:06-cv-00969 Doc. #: 413 Filed: 07/15/24 Page: 1 of 2\n"
+                       "The Court orders the parties to comply.\f"
+                       "Case: 4:06-cv-00969 Doc. #: 413 Filed: 07/15/24 Page: 2 of 2",
+            "err": "",
+            "page_count": 2,
+            "extracted_by_ocr": False,
+        }
+        recovered = "The Court orders the parties to comply.\nSO ORDERED.\nUnited States District Judge."
+        microservice_mock.side_effect = [
+            httpx.Response(200, json=ordinary),
+            httpx.Response(200, json=ordinary),
+            httpx.Response(200, json={"content": recovered, "extracted_by_ocr": True}),
+        ]
+        extract_opinion_content(self.pdf_opinion.pk, ocr_available=True,
+                                extract_metadata=False, assess_pdf_text_density=True)
+        self.pdf_opinion.refresh_from_db()
+        self.assertEqual(self.pdf_opinion.plain_text, recovered)
+        self.assertEqual(self.pdf_opinion.page_count, 2)
+        self.assertTrue(self.pdf_opinion.extracted_by_ocr)
+        self.assertEqual([call.kwargs["service"] for call in microservice_mock.call_args_list],
+                         ["document-extract", "document-extract-ocr", "recap-extract"])
+
     def test_html_content_extraction(self) -> None:
         """Can we ingest an html file?"""
         html_opinion = Opinion.objects.get(pk=self.html_opinion.pk)

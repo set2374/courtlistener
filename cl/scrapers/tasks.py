@@ -230,48 +230,62 @@ def extract_opinion_content(
         logger.error("Opinion PDF requires OCR", extra={"opinion_id": opinion.pk})
         return
 
+    def request_pdf_recovery(service, params):
+        if force_pdf_type:
+            with opinion.local_path.open(mode="rb") as opinion_file:
+                return async_to_sync(microservice)(
+                    service=service, file=opinion_file, file_type="pdf", params=params,
+                )
+        return async_to_sync(microservice)(
+            service=service, item=opinion, params=params,
+        )
+
     if ocr_available and requires_ocr:
         # The normal extractor can repeat a damaged embedded text layer.
         service = "recap-extract" if damaged_text_layer else "document-extract-ocr"
         params = {} if damaged_text_layer else {"ocr_available": ocr_available}
-        if force_pdf_type:
-            with opinion.local_path.open(mode="rb") as opinion_file:
-                response = async_to_sync(microservice)(
-                    service=service, file=opinion_file, file_type="pdf", params=params,
-                )
-        else:
-            response = async_to_sync(microservice)(
-                service=service, item=opinion, params=params,
-            )
+        response = request_pdf_recovery(service, params)
         if response.is_success and not verify_recovery:
             content = response.json()["content"]
             extracted_by_ocr = True
 
     if verify_recovery:
-        try:
-            recovered = response.json() if response.is_success else None
-        except ValueError:
-            recovered = None
-        if not isinstance(recovered, dict):
-            logger.error("Native OCR returned no usable response", extra={"opinion_id": opinion.pk})
-            return
-        content = recovered.get("content")
-        recovered_pages = recovered.get("page_count")
-        physical_pages = page_count if page_count is not None else recovered_pages
-        if (
-            not isinstance(content, str)
-            or recovered.get("err")
-            or recovered.get("extracted_by_ocr") is not True
-            or (
-                recovered_pages is not None
-                and (type(recovered_pages) is not int or recovered_pages < 1
-                     or (page_count is not None and recovered_pages != page_count))
+        def recovery_body(result):
+            try:
+                return result.json() if result.is_success else None
+            except ValueError:
+                return None
+
+        def recovered_body_is_valid(recovered):
+            if not isinstance(recovered, dict):
+                return False
+            body = recovered.get("content")
+            recovered_pages = recovered.get("page_count")
+            return (
+                isinstance(body, str)
+                and not recovered.get("err")
+                and recovered.get("extracted_by_ocr") is True
+                and (
+                    recovered_pages is None
+                    or (type(recovered_pages) is int and recovered_pages >= 1
+                        and (page_count is None or recovered_pages == page_count))
+                )
+                and not pdf_text_layer_is_damaged(body)
+                and has_pdf_body_text(body)
             )
-            or pdf_text_layer_is_damaged(content)
-            or not has_pdf_body_text(content)
-        ):
+
+        recovered = recovery_body(response)
+        if service == "document-extract-ocr" and not recovered_body_is_valid(recovered):
+            # Doctor can try OCR and still choose the ordinary embedded layer
+            # for a mixed PDF. The existing per-page RECAP extractor can recover
+            # sparse signature pages without replacing the publisher original.
+            response = request_pdf_recovery("recap-extract", {})
+            recovered = recovery_body(response)
+        if not recovered_body_is_valid(recovered):
             logger.error("Native OCR did not recover the opinion body", extra={"opinion_id": opinion.pk})
             return
+        content = recovered["content"]
+        physical_pages = page_count if page_count is not None else recovered.get("page_count")
         data = {**data, "err": "", "page_count": physical_pages}
         extracted_by_ocr = True
     else:
