@@ -4,6 +4,7 @@ from datetime import date
 from hashlib import sha1
 from io import BytesIO
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase, mock
 
 from django.core.files.storage import FileSystemStorage
@@ -123,3 +124,32 @@ class ProviderVersionOriginalTest(TestCase):
             self.assertEqual(self.restore(path="recap/invalid/file.pdf"), "native_guard_refused")
         guard.assert_called_once()
         self.s3.get_object.assert_not_called()
+
+    def test_merged_federal_source_preserves_versioned_original(self):
+        docket = SimpleNamespace(court_id="nysd", pacer_case_id="12345",
+                                 court=SimpleNamespace(jurisdiction=recovery.Court.FEDERAL_DISTRICT))
+        cluster = SimpleNamespace(source="GS", docket=docket)
+        opinion = SimpleNamespace(main_version_id=22, cluster=cluster)
+        path = "recap/gov.uscourts.nysd.12345/gov.uscourts.nysd.12345.17.0_2.pdf"
+        originals = [SimpleNamespace(pk=21)]
+        with (mock.patch.object(recovery.OpinionScraper, "is_federal_archive_original", return_value=False),
+              mock.patch.object(recovery.Opinion.objects, "select_related") as select,
+              mock.patch.object(recovery.Docket.objects, "filter") as aliases,
+              mock.patch.object(recovery.RECAPDocument.objects, "filter") as documents):
+            select.return_value.filter.return_value.first.return_value = opinion
+            aliases.return_value.filter.return_value.exists.return_value = False
+            documents.return_value.exists.return_value = False
+            self.assertTrue(recovery.verified_versioned_federal_original(path, originals))
+            self.assertFalse(recovery.verified_versioned_federal_original(path.replace("12345", "12346"), originals))
+            self.assertFalse(recovery.verified_versioned_federal_original(path, originals * 2))
+            opinion.main_version_id = None
+            self.assertFalse(recovery.verified_versioned_federal_original(path, originals))
+            opinion.main_version_id = 22
+            cluster.source = "S"
+            self.assertFalse(recovery.verified_versioned_federal_original(path, originals))
+            cluster.source = "GS"
+            aliases.return_value.filter.return_value.exists.return_value = True
+            self.assertFalse(recovery.verified_versioned_federal_original(path, originals))
+            aliases.return_value.filter.return_value.exists.return_value = False
+            documents.return_value.exists.return_value = True
+            self.assertFalse(recovery.verified_versioned_federal_original(path, originals))

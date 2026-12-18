@@ -33,3 +33,7 @@ Generalization: Ambiguous lineage, wrong digests, a shared parent path and restr
 ```
 
 After the first production retry, 26 originals were conserved. The remaining eligible 1,176 current roots are text-bearing but have no original path. An empty parent path cannot collide with a distinct source-proven historical path. The same-cluster root and exact source guards still apply.
+
+## Merged federal source provenance
+
+The subsequent exact retry restored 1,096 historical originals; 65 remaining native-guard refusals are same-cluster historical versions with combined RECAP and scanning-project provenance, one matching opinion reference, an exact federal district PACER docket path, no restricted docket alias and no RECAP document collision. The existing federal original guard requires sole RECAP provenance. The recovery command calls the native guard first and checks the same native docket/path and collision conditions for the demonstrated merged-source historical class, using the native filename and bucket primitives. This keeps active controller pins unchanged while preserving current-edition behavior. The second check repeats after download, and exact byte digest and native PDF header checks remain required. Tests cover merged-source eligibility and refusal for current opinions, missing RECAP provenance, wrong paths, restricted aliases and RECAP document collisions.

@@ -14,6 +14,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.management.base import BaseCommand
+from django.db.models import Q
 from juriscraper.lib.exceptions import InvalidDocumentError
 
 from cl.scrapers.management.commands.cl_scrape_opinions import (
@@ -22,8 +23,10 @@ from cl.scrapers.management.commands.cl_scrape_opinions import (
     Command as OpinionScraper,
 )
 from cl.lib.crypto import sha1
+from cl.lib.recap_utils import get_bucket_name, get_document_filename
 from cl.scrapers.utils import get_extension
-from cl.search.models import Opinion
+from cl.search.cluster_sources import ClusterSources
+from cl.search.models import Court, Docket, Opinion, RECAPDocument
 
 
 def restore_originals(candidates, bucket, *, deadline):
@@ -80,6 +83,43 @@ def verified_original_references(opinion_id, path, digest):
     return None, originals, versions
 
 
+
+def verified_versioned_federal_original(path, originals):
+    if OpinionScraper.is_federal_archive_original(path, originals):
+        return True
+    # The native current-edition helper requires the cluster to have RECAP as
+    # its sole source. Historical originals can survive a source merge while
+    # retaining the exact federal docket and original path.
+    if len(originals) != 1:
+        return False
+    match = re.fullmatch(
+        r"recap/[^/]+/gov[.]uscourts[.][a-z0-9]+[.][0-9]+[.]([1-9][0-9]*)[.]0"
+        r"(_[0-9]+)?[.]pdf", path,
+    )
+    if match is None:
+        return False
+    opinion = Opinion.objects.select_related("cluster__docket__court").filter(pk=originals[0].pk).first()
+    if opinion is None or opinion.main_version_id is None:
+        return False
+    docket = opinion.cluster.docket
+    source = opinion.cluster.source
+    if (source == ClusterSources.RECAP or ClusterSources.RECAP not in source
+            or docket.court.jurisdiction != Court.FEDERAL_DISTRICT
+            or not re.fullmatch(r"[1-9][0-9]*", docket.pacer_case_id or "")):
+        return False
+    bucket = get_bucket_name(docket.court_id, docket.pacer_case_id)
+    filename = get_document_filename(docket.court_id, docket.pacer_case_id, match[1], 0)
+    if match[2]:
+        filename = filename.removesuffix(".pdf") + match[2] + ".pdf"
+    return (
+        path == f"recap/{bucket}/{filename}"
+        and not Docket.objects.filter(
+            court_id=docket.court_id, pacer_case_id=docket.pacer_case_id,
+        ).filter(Q(blocked=True) | Q(date_blocked__isnull=False)).exists()
+        and not RECAPDocument.objects.filter(filepath_local=path).exists()
+    )
+
+
 def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False):
     is_federal_archive = path.startswith("recap/")
     is_html = bool(re.fullmatch(r"html/[0-9]{4}/[0-9]{2}/[0-9]{2}/[^/\\\x00-\x1f]+[.]html", path, re.I))
@@ -96,7 +136,7 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
     try:
         if is_federal_archive:
             if versioned:
-                if not OpinionScraper.is_federal_archive_original(path, originals):
+                if not verified_versioned_federal_original(path, originals):
                     return "native_guard_refused"
             else:
                 OpinionScraper.check_archive_original_paths(originals, digest)
@@ -143,7 +183,7 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
             if (status or refreshed_versions != versions
                     or set(refreshed) != set(originals)):
                 return status or "identity_unverified"
-            if is_federal_archive and not OpinionScraper.is_federal_archive_original(path, refreshed):
+            if is_federal_archive and not verified_versioned_federal_original(path, refreshed):
                 return "native_guard_refused"
             if not default_storage.exists(path):
                 if default_storage.save(path, ContentFile(content)) != path:
