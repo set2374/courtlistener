@@ -153,3 +153,38 @@ class ProviderVersionOriginalTest(TestCase):
             aliases.return_value.filter.return_value.exists.return_value = False
             documents.return_value.exists.return_value = True
             self.assertFalse(recovery.verified_versioned_federal_original(path, originals))
+
+    def test_verified_prefixed_version_preserves_all_source_bytes(self):
+        self.content = b"\r\n" + self.content
+        self.digest = sha1(self.content).hexdigest()
+        self.filter.return_value.values_list.return_value = [self.reference()]
+        response = mock.Mock(status_code=200)
+        response.json.return_value = 3
+        with (mock.patch.object(recovery, "get_extension", return_value=".pdf"),
+              mock.patch.object(recovery, "microservice", new=mock.AsyncMock(return_value=response)) as page_count,
+              mock.patch.object(recovery.OpinionScraper, "stored_archive_digest_matches", return_value=True)):
+            self.assertEqual(self.restore(), "restored")
+            self.assertEqual(self.restore(verify_only=True), "already_present")
+            self.assertEqual(page_count.call_count, 2)
+        with self.storage.open(self.path) as original:
+            self.assertEqual(original.read(), self.content)
+
+    def test_prefixed_version_requires_native_pdf_validation(self):
+        self.content = b"preamble\n" + self.content
+        self.digest = sha1(self.content).hexdigest()
+        self.filter.return_value.values_list.return_value = [self.reference()]
+        response = mock.Mock(status_code=200)
+        response.json.return_value = 0
+        with (mock.patch.object(recovery, "get_extension", return_value=".pdf"),
+              mock.patch.object(recovery, "microservice", new=mock.AsyncMock(return_value=response))):
+            self.assertEqual(self.restore(), "native_guard_refused")
+        self.assertFalse(self.storage.exists(self.path))
+
+    def test_historical_pdf_reuses_native_large_archive_bound(self):
+        self.filter.return_value.values_list.return_value = [self.reference()]
+        with (mock.patch.object(recovery.OpinionScraper, "archive_original_byte_limit", return_value=8),
+              mock.patch.object(recovery.OpinionScraper, "stored_archive_digest_matches", return_value=True)):
+            self.assertEqual(self.restore(), "restored")
+            self.filter.return_value.values_list.return_value = [self.reference(parent=None)]
+            self.storage.delete(self.path)
+            self.assertEqual(self.restore(), "object_too_large")

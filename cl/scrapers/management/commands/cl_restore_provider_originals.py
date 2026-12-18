@@ -8,6 +8,7 @@ from contextlib import closing
 from time import monotonic
 
 import boto3
+from asgiref.sync import async_to_sync
 from botocore import UNSIGNED
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
@@ -15,14 +16,17 @@ from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.management.base import BaseCommand
 from django.db.models import Q
+from httpx import HTTPError
 from juriscraper.lib.exceptions import InvalidDocumentError
 
 from cl.scrapers.management.commands.cl_scrape_opinions import (
     ARCHIVE_PDF_HEADER_BYTES,
+    LARGE_ARCHIVE_WITNESS_MAX_BYTES,
     ArchiveOriginal,
     Command as OpinionScraper,
 )
 from cl.lib.crypto import sha1
+from cl.lib.microservice_utils import microservice
 from cl.lib.recap_utils import get_bucket_name, get_document_filename
 from cl.scrapers.utils import get_extension
 from cl.search.cluster_sources import ClusterSources
@@ -120,6 +124,22 @@ def verified_versioned_federal_original(path, originals):
     )
 
 
+
+def verified_prefixed_pdf(content):
+    # Preserve the original bytes, including a publisher's leading preamble.
+    # The native PDF service must recognize the entire document and count pages.
+    if not 0 < content[:ARCHIVE_PDF_HEADER_BYTES].find(b"%PDF-"):
+        return False
+    try:
+        if get_extension(content) != ".pdf":
+            return False
+        response = async_to_sync(microservice)(service="page-count", file=content, file_type="pdf")
+        pages = response.json()
+    except (HTTPError, ValueError):
+        return False
+    return response.status_code == 200 and type(pages) is int and pages > 0
+
+
 def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False):
     is_federal_archive = path.startswith("recap/")
     is_html = bool(re.fullmatch(r"html/[0-9]{4}/[0-9]{2}/[0-9]{2}/[^/\\\x00-\x1f]+[.]html", path, re.I))
@@ -132,7 +152,8 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
     if status:
         return status
     versioned = any(parent is not None for parent in versions.values())
-    limit = OpinionScraper.archive_original_byte_limit(path)
+    limit = (LARGE_ARCHIVE_WITNESS_MAX_BYTES if is_pdf and versioned
+             else OpinionScraper.archive_original_byte_limit(path))
     try:
         if is_federal_archive:
             if versioned:
@@ -145,9 +166,12 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
                 if is_html:
                     matches_header = get_extension(stored.read(limit + 1)) == ".html"
                 else:
-                    matches_header = OpinionScraper.archive_pdf_header_matches(
-                        originals, stored.read(ARCHIVE_PDF_HEADER_BYTES),
-                    )
+                    header = stored.read(ARCHIVE_PDF_HEADER_BYTES)
+                    matches_header = OpinionScraper.archive_pdf_header_matches(originals, header)
+                    if not matches_header and versioned and 0 < header.find(b"%PDF-"):
+                        content = header + stored.read(limit + 1 - len(header))
+                        matches_header = (len(content) <= limit and sha1(content) == digest
+                                          and verified_prefixed_pdf(content))
             if matches_header and OpinionScraper.stored_archive_digest_matches(path, digest, limit=limit):
                 return "already_present"
             return "existing_digest_mismatch"
@@ -177,7 +201,11 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
                 get_extension(content) == ".html" if is_html
                 else OpinionScraper.archive_pdf_header_matches(originals, content)
             )
-            if sha1(content) != digest or not matches_header:
+            if sha1(content) != digest:
+                return "native_guard_refused"
+            if not matches_header and versioned and not is_html:
+                matches_header = verified_prefixed_pdf(content)
+            if not matches_header:
                 return "native_guard_refused"
             status, refreshed, refreshed_versions = verified_original_references(opinion_id, path, digest)
             if (status or refreshed_versions != versions
