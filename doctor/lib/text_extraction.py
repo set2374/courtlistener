@@ -4,6 +4,7 @@ import pandas as pd
 import pdfplumber
 import pytesseract
 from pdfplumber.ctm import CTM
+from pdfplumber.utils.exceptions import MalformedPDFException
 from PIL import Image
 from pytesseract import Output
 
@@ -88,9 +89,16 @@ def has_text_annotations(page: pdfplumber.pdf.Page) -> bool:
     :param page: pdf plumber
     :return: if page has annotations
     """
-    if page.annots:
+    try:
+        annotations = page.annots
+    except MalformedPDFException:
+        # Cyclic/malformed annotation objects can prevent pdfplumber from
+        # inspecting annotation subtypes even when the visible page renders.
+        # Treat the page as needing OCR instead of losing its opinion text.
+        return True
+    if annotations:
         anno_types = [
-            str(annot.get("data").get("Subtype")) for annot in page.annots
+            str(annot.get("data").get("Subtype")) for annot in annotations
         ]
         if "/'FreeText'" in anno_types or "/'Widget'" in anno_types:
             return True
