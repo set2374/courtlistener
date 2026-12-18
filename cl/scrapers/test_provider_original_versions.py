@@ -21,11 +21,11 @@ class ProviderVersionOriginalTest(TestCase):
     def reference(self, *, parent=22, cluster=10, parent_cluster=10,
                   parent_version=None, parent_path=None, blocked=False,
                   blocked_at=None, docket_blocked=False, docket_date=None,
-                  digest=None, pk=21):
+                  digest=None, pk=21, source="CS"):
         return (
             pk, digest or self.digest, blocked, blocked_at, docket_blocked,
             docket_date, parent, cluster, parent_cluster, parent_version,
-            self.parent_path if parent_path is None else parent_path,
+            self.parent_path if parent_path is None else parent_path, source,
         )
 
     def setUp(self):
@@ -139,20 +139,20 @@ class ProviderVersionOriginalTest(TestCase):
             select.return_value.filter.return_value.first.return_value = opinion
             aliases.return_value.filter.return_value.exists.return_value = False
             documents.return_value.exists.return_value = False
-            self.assertTrue(recovery.verified_versioned_federal_original(path, originals))
-            self.assertFalse(recovery.verified_versioned_federal_original(path.replace("12345", "12346"), originals))
-            self.assertFalse(recovery.verified_versioned_federal_original(path, originals * 2))
+            self.assertTrue(recovery.verified_federal_source_original(path, originals))
+            self.assertFalse(recovery.verified_federal_source_original(path.replace("12345", "12346"), originals))
+            self.assertFalse(recovery.verified_federal_source_original(path, originals * 2))
             opinion.main_version_id = None
-            self.assertFalse(recovery.verified_versioned_federal_original(path, originals))
+            self.assertFalse(recovery.verified_federal_source_original(path, originals))
             opinion.main_version_id = 22
             cluster.source = "S"
-            self.assertFalse(recovery.verified_versioned_federal_original(path, originals))
+            self.assertFalse(recovery.verified_federal_source_original(path, originals))
             cluster.source = "GS"
             aliases.return_value.filter.return_value.exists.return_value = True
-            self.assertFalse(recovery.verified_versioned_federal_original(path, originals))
+            self.assertFalse(recovery.verified_federal_source_original(path, originals))
             aliases.return_value.filter.return_value.exists.return_value = False
             documents.return_value.exists.return_value = True
-            self.assertFalse(recovery.verified_versioned_federal_original(path, originals))
+            self.assertFalse(recovery.verified_federal_source_original(path, originals))
 
     def test_verified_prefixed_version_preserves_all_source_bytes(self):
         self.content = b"\r\n" + self.content
@@ -188,3 +188,41 @@ class ProviderVersionOriginalTest(TestCase):
             self.filter.return_value.values_list.return_value = [self.reference(parent=None)]
             self.storage.delete(self.path)
             self.assertEqual(self.restore(), "object_too_large")
+
+    def test_consistent_docket_crawler_flag_preserves_public_original(self):
+        self.filter.return_value.values_list.return_value = [self.reference(
+            parent=None, docket_blocked=True, docket_date=date(2020, 1, 1))]
+        with mock.patch.object(recovery.OpinionScraper, "stored_archive_digest_matches", return_value=True):
+            self.assertEqual(self.restore(), "restored")
+            self.assertEqual(self.restore(verify_only=True), "already_present")
+        with self.storage.open(self.path) as original:
+            self.assertEqual(original.read(), self.content)
+
+    def test_docket_crawler_flag_without_public_source_provenance_is_held(self):
+        self.filter.return_value.values_list.return_value = [self.reference(
+            docket_blocked=True, docket_date=date(2020, 1, 1), source="M")]
+        self.assertEqual(self.restore(), "held")
+        self.s3.get_object.assert_not_called()
+
+    def test_current_federal_docket_crawler_flag_retains_canonical_path_guards(self):
+        docket = SimpleNamespace(court_id="nysd", pacer_case_id="12345",
+                                 blocked=True, date_blocked=date(2020, 1, 1),
+                                 court=SimpleNamespace(jurisdiction=recovery.Court.FEDERAL_DISTRICT))
+        opinion = SimpleNamespace(main_version_id=None, cluster=SimpleNamespace(source="G", docket=docket))
+        path = "recap/gov.uscourts.nysd.12345/gov.uscourts.nysd.12345.17.0.pdf"
+        originals = [SimpleNamespace(pk=21)]
+        with (mock.patch.object(recovery.OpinionScraper, "is_federal_archive_original", return_value=False),
+              mock.patch.object(recovery.Opinion.objects, "select_related") as select,
+              mock.patch.object(recovery.Docket.objects, "filter") as aliases,
+              mock.patch.object(recovery.RECAPDocument.objects, "filter") as documents):
+            select.return_value.filter.return_value.first.return_value = opinion
+            aliases.return_value.filter.return_value.exists.return_value = False
+            documents.return_value.exists.return_value = False
+            self.assertTrue(recovery.verified_federal_source_original(path, originals, docket_index_flagged=True))
+            self.assertFalse(recovery.verified_federal_source_original(path, originals))
+            self.assertFalse(recovery.verified_federal_source_original(path.replace("12345", "12346"), originals, docket_index_flagged=True))
+            aliases.return_value.filter.return_value.exists.return_value = True
+            self.assertFalse(recovery.verified_federal_source_original(path, originals, docket_index_flagged=True))
+            aliases.return_value.filter.return_value.exists.return_value = False
+            documents.return_value.exists.return_value = True
+            self.assertFalse(recovery.verified_federal_source_original(path, originals, docket_index_flagged=True))

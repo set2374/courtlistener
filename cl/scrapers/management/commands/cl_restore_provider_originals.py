@@ -65,7 +65,7 @@ def verified_original_references(opinion_id, path, digest):
         "pk", "sha1", "cluster__blocked", "cluster__date_blocked",
         "cluster__docket__blocked", "cluster__docket__date_blocked", "main_version_id",
         "cluster_id", "main_version__cluster_id", "main_version__main_version_id",
-        "main_version__local_path",
+        "main_version__local_path", "cluster__source",
     ))
     if (not any(row[:2] == (opinion_id, digest) for row in references)
             or any(row[1] != digest for row in references)):
@@ -73,9 +73,12 @@ def verified_original_references(opinion_id, path, digest):
     originals = []
     versions = {}
     for (pk, _, blocked, date_blocked, docket_blocked, docket_date, main_version,
-         cluster_id, parent_cluster, parent_version, parent_path) in references:
-        if (blocked != (date_blocked is not None) or docket_blocked is not False
-                or docket_date is not None):
+         cluster_id, parent_cluster, parent_version, parent_path, source) in references:
+        if (blocked != (date_blocked is not None)
+                or docket_blocked != (docket_date is not None)):
+            return "held", [], {}
+        if docket_blocked and not (ClusterSources.COURT_WEBSITE in source
+                                   or ClusterSources.RECAP in source):
             return "held", [], {}
         if main_version is not None and (
             parent_cluster != cluster_id or parent_version is not None
@@ -83,12 +86,12 @@ def verified_original_references(opinion_id, path, digest):
         ):
             return "held", [], {}
         originals.append(ArchiveOriginal(pk, digest, path, None, date_blocked))
-        versions[pk] = main_version
+        versions[pk] = (main_version, docket_blocked, docket_date, source)
     return None, originals, versions
 
 
 
-def verified_versioned_federal_original(path, originals):
+def verified_federal_source_original(path, originals, *, docket_index_flagged=False):
     if OpinionScraper.is_federal_archive_original(path, originals):
         return True
     # The native current-edition helper requires the cluster to have RECAP as
@@ -103,11 +106,13 @@ def verified_versioned_federal_original(path, originals):
     if match is None:
         return False
     opinion = Opinion.objects.select_related("cluster__docket__court").filter(pk=originals[0].pk).first()
-    if opinion is None or opinion.main_version_id is None:
+    if opinion is None:
         return False
     docket = opinion.cluster.docket
     source = opinion.cluster.source
-    if (source == ClusterSources.RECAP or ClusterSources.RECAP not in source
+    merged_version = opinion.main_version_id is not None and source != ClusterSources.RECAP
+    flagged_docket = docket_index_flagged and docket.blocked and docket.date_blocked is not None
+    if (not (merged_version or flagged_docket) or ClusterSources.RECAP not in source
             or docket.court.jurisdiction != Court.FEDERAL_DISTRICT
             or not re.fullmatch(r"[1-9][0-9]*", docket.pacer_case_id or "")):
         return False
@@ -115,13 +120,16 @@ def verified_versioned_federal_original(path, originals):
     filename = get_document_filename(docket.court_id, docket.pacer_case_id, match[1], 0)
     if match[2]:
         filename = filename.removesuffix(".pdf") + match[2] + ".pdf"
-    return (
-        path == f"recap/{bucket}/{filename}"
-        and not Docket.objects.filter(
-            court_id=docket.court_id, pacer_case_id=docket.pacer_case_id,
-        ).filter(Q(blocked=True) | Q(date_blocked__isnull=False)).exists()
-        and not RECAPDocument.objects.filter(filepath_local=path).exists()
-    )
+    aliases = Docket.objects.filter(court_id=docket.court_id, pacer_case_id=docket.pacer_case_id)
+    if flagged_docket:
+        # Consistent crawler flags are recorded publication metadata. Inconsistent
+        # alias metadata still prevents restoration to a shared original path.
+        held_alias = aliases.filter(Q(blocked=True, date_blocked__isnull=True)
+                                    | Q(blocked=False, date_blocked__isnull=False)).exists()
+    else:
+        held_alias = aliases.filter(Q(blocked=True) | Q(date_blocked__isnull=False)).exists()
+    return (path == f"recap/{bucket}/{filename}" and not held_alias
+            and not RECAPDocument.objects.filter(filepath_local=path).exists())
 
 
 
@@ -151,13 +159,14 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
     status, originals, versions = verified_original_references(opinion_id, path, digest)
     if status:
         return status
-    versioned = any(parent is not None for parent in versions.values())
+    versioned = any(parent is not None for parent, _, _, _ in versions.values())
+    docket_index_flagged = any(blocked for _, blocked, _, _ in versions.values())
     limit = (LARGE_ARCHIVE_WITNESS_MAX_BYTES if is_pdf and versioned
              else OpinionScraper.archive_original_byte_limit(path))
     try:
         if is_federal_archive:
-            if versioned:
-                if not verified_versioned_federal_original(path, originals):
+            if versioned or docket_index_flagged:
+                if not verified_federal_source_original(path, originals, docket_index_flagged=docket_index_flagged):
                     return "native_guard_refused"
             else:
                 OpinionScraper.check_archive_original_paths(originals, digest)
@@ -192,7 +201,7 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
         return "storage_failed"
 
     try:
-        if is_html or versioned:
+        if is_html or versioned or docket_index_flagged:
             # Historical versions retain their own exact original path and bytes.
             # The active-edition archive helper requires current opinion rows;
             # reuse its header, size and digest checks with the HTML path's
@@ -211,7 +220,8 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
             if (status or refreshed_versions != versions
                     or set(refreshed) != set(originals)):
                 return status or "identity_unverified"
-            if is_federal_archive and not verified_versioned_federal_original(path, refreshed):
+            if is_federal_archive and not verified_federal_source_original(
+                    path, refreshed, docket_index_flagged=docket_index_flagged):
                 return "native_guard_refused"
             if not default_storage.exists(path):
                 if default_storage.save(path, ContentFile(content)) != path:
