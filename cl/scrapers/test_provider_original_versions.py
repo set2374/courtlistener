@@ -104,6 +104,17 @@ class ProviderVersionOriginalTest(TestCase):
         self.assertEqual(self.restore(), "identity_unverified")
         self.s3.get_object.assert_not_called()
 
+    def test_shared_path_with_stored_bytes_uses_native_distinct_edition_guard(self):
+        self.filter.return_value.values_list.return_value = [
+            self.reference(), self.reference(pk=22, digest="a" * 40),
+        ]
+        from django.core.files.base import ContentFile
+        self.storage.save(self.path, ContentFile(self.content))
+        with mock.patch.object(recovery, "restore_distinct_original", return_value="restored") as split:
+            self.assertEqual(self.restore(), "restored")
+            split.assert_called_once_with(self.s3, "fixture", 21, self.path, self.digest, is_html=False)
+            self.assertEqual(self.restore(verify_only=True), "identity_unverified")
+
     def test_lineage_change_during_download_is_not_restored(self):
         self.filter.return_value.values_list.side_effect = [
             [self.reference()], [self.reference(parent=23)],

@@ -49,3 +49,26 @@ The terminal source retry has 70 pending references. All 56 holds were consisten
 ## Canonical bankruptcy archive originals
 
 The consistent docket crawler correction restored 46 originals. The nine remaining federal archive guard refusals all belong to bankruptcy courts (FB), with exact native court and PACER docket keys, exact canonical source paths, consistent docket alias metadata, no shared RECAP document path, and exact public provider bytes. The native federal original helper only accepts district court jurisdiction. Reuse its native bucket and filename primitives for federal bankruptcy courts as well, retaining recognized RECAP provenance, docket identity, same-path reference checks, alias safeguards and exact digest. The bounded storage path supports current and historical bankruptcy originals without modifying native opinion access metadata.
+
+### Distinct source editions sharing a native path
+
+When two public court-origin records share one native filename but record different SHA1 values, the existing stored original must match the other record and the unsigned source object must match the target. Under a native row lock, allocate the target's native FileField filename using its opinion ID and exact digest. Refuse an unverified lineage, inconsistent access metadata, sealed docket, colliding document reference, incorrect content type, or either incorrect digest. Preserve the existing storage object, both opinion identities, metadata, text and version links. The same source candidate is idempotent after its native path is separated. The Library-side delta assignment must retain a native opinion-and-digest path for a same-digest metadata replay before activating this source change.
+
+EX131 isolated native replay verifies exact PDF and HTML editions, wrong-digest refusal, preservation of the other edition and native version links, idempotent retries, and rollback. Seven production public-source pairs were independently verified as exact stored/provider digest matches before recovery.
+
+Native-Code-First Review:
+- Need: recover distinct exact public original bytes currently sharing a native opinion path.
+- Search: `cl/scrapers/management/commands/cl_restore_provider_originals.py:64`, `cl/scrapers/management/commands/cl_scrape_opinions.py:567`, `cl/lib/model_helpers.py:452`, and the installed Django site-packages FileField.generate_filename and Storage.save APIs in the source engine Docker runtime.
+- Native option: reuse the native Opinion FileField filename allocator, native storage service, native SHA1 and archive size guard, and the existing restoration command.
+- Gap: the existing guard deliberately rejects conflicting references and cannot establish a distinct native reference even when both editions are independently proven by exact bytes.
+- Decision: extend the existing restore command for the specific proven two-edition collision. Acquire native row locks and allocate an opinion-and-digest-specific native filename only after the other edition's stored digest matches.
+- Duplication check: existing native storage and recovery command remain authoritative. No extra store, index, collector or separate original recovery service.
+
+Root-Cause Review:
+- Symptom: seven public provider originals remain unavailable despite the provider and native store each holding exact bytes for a different opinion edition.
+- Root cause: the underlying native source identity invariant in `cl/lib/model_helpers.py:452` uses caption-derived filenames; the affected class has two opinion editions with different identities and one storage path.
+- Evidence: `cl/scrapers/management/commands/cl_restore_provider_originals.py`, `cl/scrapers/test_provider_original_versions.py`, EX131 public path probe `/var/tmp/litigus-provider-path-conflicts-dec18.K7CEONLP/probe.jsonl` proved seven pairs of independent stored and unsigned provider digest matches, and the isolated native replay `/var/tmp/litigus-provider-distinct-paths-dec18.1r8EnNbE/ex131-distinct-originals.log` verified the collision class.
+- Scope: two distinct recorded SHA1 values, one exact stored path, one exact public court-origin provider source, PDF or HTML, verified version relationships and consistent metadata. Refuse absent original bytes, unrelated path references, unproven version lineage, inconsistent metadata, sealed docket and incorrect content.
+- Fix strategy: source-level repair in `cl/scrapers/management/commands/cl_restore_provider_originals.py` restores the general identity invariant by allocating an opinion-and-digest-specific native file field path for every verified two-edition collision. Retain exact bytes and lineage. The Library delta retention change is a prerequisite to production activation.
+- Regression test: `cl/scrapers/test_provider_original_versions.py` covers the native guard entry and 16 source command regressions; `/var/tmp/litigus-provider-distinct-paths-dec18.1r8EnNbE/fixture/rehearse-ct.py` covers exact native PDF and HTML collision replay, wrong-digest refusal, alias preservation, idempotence and rollback on EX131.
+- Blast radius: bounded source original references only. No opinion text, access metadata, vector, version link, docket or watermark changes. Old path and bytes remain intact for the other edition.

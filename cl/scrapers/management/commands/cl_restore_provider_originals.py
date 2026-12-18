@@ -15,6 +15,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.management.base import BaseCommand
+from django.db import transaction
 from django.db.models import Q
 from httpx import HTTPError
 from juriscraper.lib.exceptions import InvalidDocumentError
@@ -149,6 +150,67 @@ def verified_prefixed_pdf(content):
     return response.status_code == 200 and type(pages) is int and pages > 0
 
 
+@transaction.atomic
+def restore_distinct_original(s3, bucket, opinion_id, path, digest, *, is_html):
+    """Separate a proven two-edition native filename collision without overwriting either edition."""
+    if not default_storage.exists(path):
+        return "identity_unverified"
+    references = list(Opinion.objects.select_for_update(of=("self",)).filter(
+        Q(local_path=path) | Q(pk=opinion_id),
+    ).select_related("cluster__docket", "main_version").order_by("pk"))
+    target = next((row for row in references if row.pk == opinion_id and row.sha1 == digest), None)
+    if target is None or len(references) != 2:
+        return "identity_unverified"
+    other = next(row for row in references if row.pk != target.pk)
+    if (other.local_path.name != path or other.sha1 == digest
+            or not re.fullmatch(r"[0-9a-f]{40}", other.sha1)
+            or ClusterSources.COURT_WEBSITE not in target.cluster.source
+            or RECAPDocument.objects.filter(filepath_local=path).exists()):
+        return "identity_unverified"
+    for row in references:
+        cluster = row.cluster
+        if (cluster.blocked != (cluster.date_blocked is not None)
+                or cluster.docket.blocked or cluster.docket.date_blocked is not None
+                or (row.main_version_id is not None and (
+                    row.main_version.cluster_id != row.cluster_id or row.main_version.main_version_id is not None
+                ))):
+            return "held"
+    field = target.local_path.field
+    extension = "html" if is_html else "pdf"
+    destination = field.generate_filename(target, f"provider-original-{target.pk}-{digest}.{extension}")
+    limit = OpinionScraper.archive_original_byte_limit(path)
+    if not OpinionScraper.stored_archive_digest_matches(path, other.sha1, limit=limit):
+        return "identity_unverified"
+    if target.local_path.name == destination:
+        return ("already_present" if OpinionScraper.stored_archive_digest_matches(destination, digest, limit=limit)
+                else "existing_digest_mismatch")
+    if (target.local_path.name != path or Opinion.objects.filter(local_path=destination).exists()
+            or RECAPDocument.objects.filter(filepath_local=destination).exists()):
+        return "identity_unverified"
+    response = s3.get_object(Bucket=bucket, Key=path)
+    with closing(response["Body"]) as body:
+        if response["ContentLength"] > limit:
+            return "object_too_large"
+        content = body.read(limit + 1)
+    if len(content) > limit or sha1(content) != digest:
+        return "native_guard_refused"
+    if is_html:
+        valid = get_extension(content) == ".html"
+    else:
+        valid = content.startswith(b"%PDF-") or verified_prefixed_pdf(content)
+    if not valid:
+        return "native_guard_refused"
+    if not default_storage.exists(destination):
+        if default_storage.save(destination, ContentFile(content), max_length=field.max_length) != destination:
+            return "native_guard_refused"
+    if not OpinionScraper.stored_archive_digest_matches(destination, digest, limit=limit):
+        return "existing_digest_mismatch"
+    if not OpinionScraper.stored_archive_digest_matches(path, other.sha1, limit=limit):
+        return "existing_digest_mismatch"
+    updated = Opinion.objects.filter(pk=target.pk, local_path=path, sha1=digest).update(local_path=destination)
+    return "restored" if updated == 1 else "identity_unverified"
+
+
 def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False):
     is_federal_archive = path.startswith("recap/")
     is_html = bool(re.fullmatch(r"html/[0-9]{4}/[0-9]{2}/[0-9]{2}/[^/\\\x00-\x1f]+[.]html", path, re.I))
@@ -159,6 +221,14 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
         return "unverified_digest"
     status, originals, versions = verified_original_references(opinion_id, path, digest)
     if status:
+        if (status == "identity_unverified" and not verify_only and (is_html or is_pdf)
+                and default_storage.exists(path)):
+            try:
+                return restore_distinct_original(s3, bucket, opinion_id, path, digest, is_html=is_html)
+            except (BotoCoreError, ClientError):
+                return "provider_read_failed"
+            except OSError:
+                return "storage_failed"
         return status
     versioned = any(parent is not None for parent, _, _, _ in versions.values())
     docket_index_flagged = any(blocked for _, blocked, _, _ in versions.values())
