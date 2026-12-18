@@ -11,6 +11,7 @@ import boto3
 from botocore import UNSIGNED
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.management.base import BaseCommand
 from juriscraper.lib.exceptions import InvalidDocumentError
@@ -20,6 +21,8 @@ from cl.scrapers.management.commands.cl_scrape_opinions import (
     ArchiveOriginal,
     Command as OpinionScraper,
 )
+from cl.lib.crypto import sha1
+from cl.scrapers.utils import get_extension
 from cl.search.models import Opinion
 
 
@@ -50,34 +53,46 @@ def restore_originals(candidates, bucket, *, deadline):
             "candidate_count": len(candidates), "counts": counts, "open": unresolved}
 
 
-def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False):
-    is_federal_archive = path.startswith("recap/")
-    if not is_federal_archive and not re.fullmatch(r"pdf/[0-9]{4}/[0-9]{2}/[0-9]{2}/[^/\\\x00-\x1f]+[.]pdf", path, re.I):
-        return "unsupported_path"
-    if not re.fullmatch(r"[0-9a-f]{40}", digest):
-        return "unverified_digest"
-    # Check exact ownership before fetching. The native writer repeats this
-    # query before saving, including the dated index-private distinction.
+def verified_original_references(opinion_id, path, digest):
     references = list(Opinion.objects.filter(local_path=path).values_list(
         "pk", "sha1", "cluster__blocked", "cluster__date_blocked",
         "cluster__docket__blocked", "cluster__docket__date_blocked", "main_version_id",
-    )[:2])
-    if len(references) != 1 or references[0][:2] != (opinion_id, digest):
-        return "identity_unverified"
-    _, _, blocked, date_blocked, docket_blocked, docket_date, main_version = references[0]
-    if (blocked != (date_blocked is not None) or docket_blocked is not False
-            or docket_date is not None or main_version is not None):
-        return "held"
-    original = ArchiveOriginal(opinion_id, digest, path, None, date_blocked)
+    ))
+    if (not any(row[:2] == (opinion_id, digest) for row in references)
+            or any(row[1] != digest for row in references)):
+        return "identity_unverified", []
+    originals = []
+    for pk, _, blocked, date_blocked, docket_blocked, docket_date, main_version in references:
+        if (blocked != (date_blocked is not None) or docket_blocked is not False
+                or docket_date is not None or main_version is not None):
+            return "held", []
+        originals.append(ArchiveOriginal(pk, digest, path, None, date_blocked))
+    return None, originals
+
+
+def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False):
+    is_federal_archive = path.startswith("recap/")
+    is_html = bool(re.fullmatch(r"html/[0-9]{4}/[0-9]{2}/[0-9]{2}/[^/\\\x00-\x1f]+[.]html", path, re.I))
+    is_pdf = bool(re.fullmatch(r"pdf/[0-9]{4}/[0-9]{2}/[0-9]{2}/[^/\\\x00-\x1f]+[.]pdf", path, re.I))
+    if not (is_federal_archive or is_html or is_pdf):
+        return "unsupported_path"
+    if not re.fullmatch(r"[0-9a-f]{40}", digest):
+        return "unverified_digest"
+    status, originals = verified_original_references(opinion_id, path, digest)
+    if status:
+        return status
     limit = OpinionScraper.archive_original_byte_limit(path)
     try:
         if is_federal_archive:
-            OpinionScraper.check_archive_original_paths([original], digest)
+            OpinionScraper.check_archive_original_paths(originals, digest)
         if default_storage.exists(path):
             with default_storage.open(path, "rb") as stored:
-                matches_header = OpinionScraper.archive_pdf_header_matches(
-                    [original], stored.read(ARCHIVE_PDF_HEADER_BYTES),
-                )
+                if is_html:
+                    matches_header = get_extension(stored.read(limit + 1)) == ".html"
+                else:
+                    matches_header = OpinionScraper.archive_pdf_header_matches(
+                        originals, stored.read(ARCHIVE_PDF_HEADER_BYTES),
+                    )
             if matches_header and OpinionScraper.stored_archive_digest_matches(path, digest, limit=limit):
                 return "already_present"
             return "existing_digest_mismatch"
@@ -98,7 +113,19 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
         return "storage_failed"
 
     try:
-        OpinionScraper.restore_archive_original([original], content)
+        if is_html:
+            if sha1(content) != digest or get_extension(content) != ".html":
+                return "native_guard_refused"
+            status, refreshed = verified_original_references(opinion_id, path, digest)
+            if status or {(r.pk, r.index_private_since) for r in refreshed} != {(r.pk, r.index_private_since) for r in originals}:
+                return status or "identity_unverified"
+            if not default_storage.exists(path):
+                if default_storage.save(path, ContentFile(content)) != path:
+                    return "native_guard_refused"
+            if not OpinionScraper.stored_archive_digest_matches(path, digest, limit=limit):
+                return "existing_digest_mismatch"
+        else:
+            OpinionScraper.restore_archive_original(originals, content)
     except InvalidDocumentError:
         return "native_guard_refused"
     except OSError:
