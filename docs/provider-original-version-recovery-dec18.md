@@ -2,7 +2,7 @@
 
 The installed provider original restoration command rejected any record with a main-version pointer before checking its source bytes. The December 18 committed pending queue contained 1,264 originals. The native readback identified 1,202 superseded records with a current root in the same cluster, an unrestricted docket, and a distinct original path. A historical edition's exact original can be conserved while search serves the current opinion.
 
-Reuse the existing provider original command, native PDF header, federal archive path, byte limit and stored digest checks. For a version, verify that the parent is a current root of the same cluster with a different source path, and repeat the exact reference and lineage checks before restoring the bytes using the storage operation already used for HTML originals. Existing root PDF behavior remains unchanged. Shared paths with conflicting digest, nested or ambiguous lineage and restricted dockets stay held. No opinion rows, access flags, version relationships, indexes or vectors are changed by this command.
+Reuse the existing provider original command, native PDF header, federal archive path, byte limit and stored digest checks. For a version, verify that the parent is a current root of the same cluster whose source path does not collide with the version's path, and repeat the exact reference and lineage checks before restoring the bytes using the storage operation already used for HTML originals. Existing root PDF behavior remains unchanged. Shared paths with conflicting digest, nested or ambiguous lineage and restricted dockets stay held. No opinion rows, access flags, version relationships, indexes or vectors are changed by this command.
 
 Regression coverage exercises distinct-path original restoration and idempotent verification, parent file preservation, crawler metadata, ambiguous linkage, shared-path digest conflicts, changes during download, invalid source digest, and the native federal archive guard.
 
@@ -31,3 +31,5 @@ Why: Original recovery conflated a native version relation with a path that cann
 Fix: Validate current same-cluster ancestry and a distinct path, then reuse native exact source byte checks.
 Generalization: Ambiguous lineage, wrong digests, a shared parent path and restricted dockets remain held.
 ```
+
+After the first production retry, 26 originals were conserved. The remaining eligible 1,176 current roots are text-bearing but have no original path. An empty parent path cannot collide with a distinct source-proven historical path. The same-cluster root and exact source guards still apply.

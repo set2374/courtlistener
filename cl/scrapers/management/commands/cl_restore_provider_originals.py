@@ -72,7 +72,7 @@ def verified_original_references(opinion_id, path, digest):
             return "held", [], {}
         if main_version is not None and (
             parent_cluster != cluster_id or parent_version is not None
-            or not parent_path or parent_path == path
+            or parent_path == path
         ):
             return "held", [], {}
         originals.append(ArchiveOriginal(pk, digest, path, None, date_blocked))

@@ -78,7 +78,6 @@ class ProviderVersionOriginalTest(TestCase):
             self.reference(parent_cluster=11),
             self.reference(parent_version=23),
             self.reference(parent_path=self.path),
-            self.reference(parent_path=""),
             self.reference(docket_blocked=True),
             self.reference(docket_date=date(2020, 1, 1)),
             self.reference(blocked=True),
@@ -89,6 +88,13 @@ class ProviderVersionOriginalTest(TestCase):
                 self.assertEqual(self.restore(), "held")
         self.s3.get_object.assert_not_called()
         self.assertFalse(self.storage.exists(self.path))
+
+    def test_text_only_current_root_can_preserve_historical_original(self):
+        self.filter.return_value.values_list.return_value = [self.reference(parent_path="")]
+        with mock.patch.object(recovery.OpinionScraper, "stored_archive_digest_matches", return_value=True):
+            self.assertEqual(self.restore(), "restored")
+        with self.storage.open(self.path) as original:
+            self.assertEqual(original.read(), self.content)
 
     def test_shared_path_digest_conflict_is_not_restored(self):
         self.filter.return_value.values_list.return_value = [
