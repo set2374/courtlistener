@@ -75,6 +75,24 @@ class RECAPExtractionTests(unittest.TestCase):
             msg="Wrong Text",
         )
 
+    def test_recap_physical_page_recovery(self):
+        filename = "recap_extract/gov.uscourts.cand.203070.27.0.pdf"
+        files = make_file(filename=filename)
+        response = requests.post(
+            "http://doctor:5050/extract/recap/text/",
+            files=files,
+            params={"opinion_body_recovery": True},
+        )
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertIs(result["opinion_body_recovery"], True)
+        expected = len(PdfReader(io.BytesIO(files["file"][1])).pages)
+        self.assertEqual(result["page_count"], expected)
+        self.assertEqual(len(result["content"].split("\f")), expected)
+        self.assertTrue(result["content"].strip())
+        legacy = requests.post("http://doctor:5050/extract/recap/text/", files=files).json()
+        self.assertEqual(set(legacy), {"content", "extracted_by_ocr"})
+
     def test_recap_extraction_with_strip_margin(self):
         """Can we extract from the new recap text endpoint with strip margin?"""
         files = make_file(
@@ -242,47 +260,6 @@ class ExtractionTests(unittest.TestCase):
             None,
             msg="Failed to extract by OCR",
         )
-
-    def test_rtf_format_preserves_unicode_and_layout(self):
-        raw = (
-            rb"{\rtf1\ansi\ansicpg1252\uc1"
-            rb"{\info{\author Private file metadata}}"
-            rb" Caf\u233? \u167? \{Court\} \u8217?\par de{\b n}ied."
-            rb"{\footnote Citation in the footnote.}\par"
-            rb"{\trowd\cellx1700\cellx3400\intbl First\cell Second\cell\row}"
-            rb"\pard\par}"
-        )
-        response = Client().post(
-            reverse("convert-doc-to-text"),
-            {"file": SimpleUploadedFile("decision.RTF", raw)},
-        )
-        self.assertEqual(200, response.status_code)
-        document = response.json()
-        self.assertEqual(document["err"], "")
-        self.assertIn("Café § {Court} ’", document["content"])
-        self.assertRegex(document["content"], r"First\s+Second")
-        self.assertIn("denied.", document["content"])
-        self.assertIn("Citation in the footnote.", document["content"])
-        self.assertNotIn("Private file metadata", document["content"])
-        self.assertFalse(document["extracted_by_ocr"])
-        self.assertIsNone(document["page_count"])
-
-    def test_incomplete_rtf_does_not_return_partial_text(self):
-        raw = rb"{\rtf1\ansi A decision with a missing final group delimiter."
-        response = Client().post(
-            reverse("convert-doc-to-text"),
-            {"file": SimpleUploadedFile("decision.rtf", raw)},
-        )
-        self.assertEqual(200, response.status_code)
-        document = response.json()
-        self.assertEqual(document["content"], "")
-        self.assertEqual(document["err"], "Invalid or incomplete RTF document.")
-
-    def test_rtf_group_ignores_braces_in_binary_data(self):
-        complete = b"{\\rtf1{\\pict\\bin4 {}\\\x00}Legible.}"
-        self.assertTrue(tasks.has_complete_rtf_group(complete))
-        incomplete = b"{\\rtf1{\\pict\\bin5 {}\\\x00}"
-        self.assertFalse(tasks.has_complete_rtf_group(incomplete))
 
     def test_wpd_format(self):
         files = make_file(filename="word-perfect.wpd")

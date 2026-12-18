@@ -124,6 +124,7 @@ class DocumentForm(BaseFileForm):
     ocr_available = forms.BooleanField(label="ocr-available", required=False)
     mime = forms.BooleanField(label="mime", required=False)
     strip_margin = forms.BooleanField(label="strip-margin", required=False)
+    opinion_body_recovery = forms.BooleanField(label="opinion-body-recovery", required=False)
 
 
 class StructuredOpinionForm(forms.Form):

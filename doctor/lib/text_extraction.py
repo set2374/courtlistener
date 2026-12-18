@@ -1,11 +1,14 @@
 import re
+import subprocess
+from io import BytesIO
 
 import pandas as pd
 import pdfplumber
 import pytesseract
+import pypdfium2
 from pdfplumber.ctm import CTM
 from pdfplumber.utils.exceptions import MalformedPDFException
-from PIL import Image
+from PIL import Image, ImageOps
 from pytesseract import Output
 
 
@@ -154,7 +157,8 @@ def page_needs_ocr(page: pdfplumber.pdf.Page, page_text: str) -> bool:
 
 
 def convert_pdf_page_to_image(
-    page: pdfplumber.pdf.Page, strip_margin: bool
+    page: pdfplumber.pdf.Page, strip_margin: bool, resolution: int = 300,
+    render_forms: bool = False,
 ) -> Image:
     """Convert page to image and crop margin if applicable
 
@@ -162,9 +166,26 @@ def convert_pdf_page_to_image(
     :param strip_margin: whether to crop the margin
     :return: The cropped page image
     """
-    img = page.to_image(resolution=300)
-    _, _, w, h = page.bbox
-    width = w * img.scale
+    if render_forms and page.pdf.path is not None:
+        # pdfplumber uses PDFium without initializing the document form environment.
+        # The rendered public filing can contain visible widget values absent from that raster.
+        with pypdfium2.PdfDocument(page.pdf.path) as document:
+            document.init_forms()
+            pdf_page = document.get_page(page.page_number - 1)
+            try:
+                scale = resolution / 72
+                bitmap = pdf_page.render(scale=scale, may_draw_forms=True, grayscale=True)
+                try:
+                    original = bitmap.to_pil().copy()
+                finally:
+                    bitmap.close()
+            finally:
+                pdf_page.close()
+        width = original.width
+    else:
+        img = page.to_image(resolution=resolution)
+        original = img.original
+        width = page.width * img.scale
 
     if strip_margin:
         pixels_per_inch = width / 8.5
@@ -174,13 +195,13 @@ def convert_pdf_page_to_image(
             pixels_per_inch * 8,  # 8" from left edge (.5" from right)
             pixels_per_inch * 10.5,  # 10.5" from top (.5" from bottom)
         )
-        image = img.original.crop(bbox)
+        image = original.crop(bbox)
     else:
-        image = img.original
+        image = original
     return image
 
 
-def ocr_image_to_data(image: Image) -> list[pd.DataFrame]:
+def ocr_image_to_data(image: Image, segmentation_mode: int = 6) -> list[pd.DataFrame]:
     """Perform OCR on an image to extract data
 
     Convert the image of the pdf page to OCR data
@@ -203,7 +224,7 @@ def ocr_image_to_data(image: Image) -> list[pd.DataFrame]:
 
     data_dict = pytesseract.image_to_data(
         image,
-        config="-c preserve_interword_spaces=1x1 -c tessedit_do_invert=0 --psm 6 -l eng",
+        config=f"-c preserve_interword_spaces=1x1 -c tessedit_do_invert=0 --psm {segmentation_mode} -l eng",
         output_type=Output.DICT,
     )
     df = pd.DataFrame(data_dict)
@@ -221,7 +242,10 @@ def ocr_image_to_data(image: Image) -> list[pd.DataFrame]:
     return blocks
 
 
-def extract_with_ocr(page: pdfplumber.pdf.Page, strip_margin: bool) -> str:
+def extract_with_ocr(
+    page: pdfplumber.pdf.Page, strip_margin: bool, resolution: int = 300,
+    recover_visible_body: bool = False,
+) -> str:
     """Extract the page using OCR
 
     :param page:Pdf Plumber Page
@@ -229,8 +253,60 @@ def extract_with_ocr(page: pdfplumber.pdf.Page, strip_margin: bool) -> str:
     :return: The extracted content for the page
     """
 
-    image = convert_pdf_page_to_image(page, strip_margin)
+    if recover_visible_body:
+        image = convert_pdf_page_to_image(page, strip_margin, resolution, render_forms=True)
+    elif resolution == 300:
+        image = convert_pdf_page_to_image(page, strip_margin)
+    else:
+        image = convert_pdf_page_to_image(page, strip_margin, resolution)
     data = ocr_image_to_data(image)
+    if recover_visible_body:
+        def score(blocks):
+            words = [word for block in blocks for _, word in block.iterrows() if str(word["text"]).strip()]
+            high = sum(word["conf"] >= 60 and bool(re.search(r"\w{2,}", str(word["text"]))) for word in words)
+            mean = sum(word["conf"] for word in words) / max(1, len(words))
+            return high, mean
+
+        high, mean = score(data)
+        if mean < 55:
+            # Recover rotated exhibit tables or noisy scanned signature pages via the same native OCR engine.
+            try:
+                rotation = pytesseract.image_to_osd(image, output_type=Output.DICT)["rotate"]
+            except pytesseract.TesseractError:
+                rotation = 0
+            variants = []
+            if rotation in (90, 180, 270):
+                rotated = image.rotate(-rotation, expand=True)
+                variants.append((rotated, 6))
+                if page.pdf.path is not None and not strip_margin:
+                    # Poppler's page raster is an independent native renderer for rotated exhibits.
+                    # Preserve the table spacing from Tesseract when it confirms the body in this orientation.
+                    try:
+                        raster = subprocess.run(
+                            ["pdftoppm", "-r", str(resolution), "-f", str(page.page_number),
+                             "-l", str(page.page_number), "-gray", "-singlefile", "-png", str(page.pdf.path)],
+                            capture_output=True, check=True, timeout=45,
+                        ).stdout
+                        alternate = Image.open(BytesIO(raster)).rotate(-rotation, expand=True)
+                        alternative_data = ocr_image_to_data(alternate)
+                        alt_high, alt_mean = score(alternative_data)
+                        native_high, native_mean = score(ocr_image_to_data(rotated))
+                        if (alt_high >= max(high + 10, high * 1.3, native_high * .9)
+                            and alt_mean > mean and alt_mean >= native_mean * .9):
+                            text = pytesseract.image_to_string(
+                                alternate, config="-c preserve_interword_spaces=1 --psm 6 -l eng"
+                            )
+                            if text.strip():
+                                return cleanup_content(text.rstrip("\f\n"), page.page_number)
+                    except (OSError, subprocess.SubprocessError, pytesseract.TesseractError):
+                        pass  # Retain the existing native PDFium recovery path.
+            cleaned = ImageOps.autocontrast(ImageOps.grayscale(image)).point(lambda x: 255 if x > 145 else 0)
+            variants.extend(((cleaned, 6), (cleaned, 3)))
+            for alternative, mode in variants:
+                alternative_data = ocr_image_to_data(alternative, mode)
+                alt_high, alt_mean = score(alternative_data)
+                if alt_high >= max(high + 10, high * 1.3) and alt_mean > mean:
+                    image, data, high, mean = alternative, alternative_data, alt_high, alt_mean
     content = ""
     prev = {}
     for words in data:

@@ -166,16 +166,19 @@ def extract_recap_document(request) -> JsonResponse:
 
     try:
         strip_margin = form.cleaned_data["strip_margin"]
+        opinion_body_recovery = form.cleaned_data["opinion_body_recovery"]
         content, extracted_by_ocr = extract_recap_pdf(
             filepath=filepath,
             strip_margin=strip_margin,
+            opinion_body_recovery=opinion_body_recovery,
         )
-        return JsonResponse(
-            {
-                "content": content,
-                "extracted_by_ocr": extracted_by_ocr,
-            }
-        )
+        response = {"content": content, "extracted_by_ocr": extracted_by_ocr}
+        if opinion_body_recovery:
+            response.update(
+                opinion_body_recovery=True,
+                page_count=get_page_count(filepath, "pdf"),
+            )
+        return JsonResponse(response)
     finally:
         cleanup_form(form)
 

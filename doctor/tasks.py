@@ -1142,21 +1142,45 @@ def get_document_number_from_pdf(path: str) -> str:
 def extract_recap_pdf(
     filepath: str,
     strip_margin: bool = False,
+    opinion_body_recovery: bool = False,
 ) -> tuple[str, bool]:
     """Extract from RECAP PDF
 
     :param filepath: The path to the PDF
     :param strip_margin: Whether to remove 1 inch margin from text extraction
+    :param opinion_body_recovery: Preserve physical pages and recover corrupt
+        or sparse page bodies for a checked opinion extraction.
     :return: A tuple containing the text and a boolean indicating ocr usage
     """
     content = ""
+    physical_pages = []
     extracted_by_ocr = False
+    invalid_text = re.compile(r"[\x00-\x08\x0e-\x1f\x7f\ufffd]")
     with pdfplumber.open(filepath) as pdf:
         for page in pdf.pages:
             page_text = get_page_text(page, strip_margin=strip_margin)
-            if page_needs_ocr(page, page_text):
-                extracted_by_ocr = True
-                page_text = extract_with_ocr(page, strip_margin=strip_margin)
-            content += f"\n{page_text}"
+            needs_ocr = page_needs_ocr(page, page_text)
+            if opinion_body_recovery:
+                damaged = bool(invalid_text.search(page_text) or "(cid:" in page_text)
+                body_chars = len("".join(page_text.split()))
+                if needs_ocr or damaged or body_chars < 200:
+                    candidate = extract_with_ocr(page, strip_margin=strip_margin, resolution=200, recover_visible_body=True)
+                    candidate_chars = len("".join(candidate.split()))
+                    if (
+                        candidate_chars > 0
+                        and not invalid_text.search(candidate)
+                        and "(cid:" not in candidate
+                        and (damaged or candidate_chars > body_chars)
+                    ):
+                        page_text = candidate
+                        extracted_by_ocr = True
+                physical_pages.append(remove_excess_whitespace(page_text))
+            else:
+                if needs_ocr:
+                    extracted_by_ocr = True
+                    page_text = extract_with_ocr(page, strip_margin=strip_margin)
+                content += f"\n{page_text}"
+    if opinion_body_recovery:
+        return "\f".join(physical_pages), extracted_by_ocr
     content = remove_excess_whitespace(content)
     return content, extracted_by_ocr
