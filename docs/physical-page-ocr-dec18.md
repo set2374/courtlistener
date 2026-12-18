@@ -1,0 +1,7 @@
+# Physical PDF pages and OCR detection
+
+Native-Code-First Review: Reuse the native `needs_ocr` predicate and its existing physical page-count input. The missing capability was precedence for complete physical pages over incidental textual page references. No new parser, service, or parallel indexing path is introduced.
+
+Root cause: On a 29-page public Arkansas administrative law decision, the native ordinary extractor returned 56,076 characters and substantive body on all physical pages. The textual page marker heuristic nevertheless requested OCR. Both native recovery services selected the complete embedded layer, causing a valid body to be rejected by the separate OCR-result validator. Physical boundaries supplied by the extractor now corroborate substantial body on every page before accepting ordinary text, while header-only physical pages require OCR. Sparse or untrusted boundaries retain the existing marker and density checks. Decoder damage remains an independent worker guard.
+
+Regression: Run the native TestRecapUtils class and the exact publisher-PDF regression in an isolated owned Linux environment. The fixture's SHA-256 is 09633cf9dd8f83d2bc6bb3a9199dd6b292182ba6c2ca1e7390f7b6f3b1e93c5c. Deployment replaces only `cl/lib/recap_utils.py`, requires an empty native worker and shared writer locks, and preserves original source and promoted watermarks. Restore the previous exact file and restart the native worker if verification fails.

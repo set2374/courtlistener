@@ -216,6 +216,33 @@ def needs_ocr(content, page_count: int | None = None) -> bool:
     :param page_count: The number of pages of the document.
     :return: True if OCR is needed, False otherwise.
     """
+    pages = []
+    if page_count is not None:
+        pages = content.split("\f")
+        # pdftotext can emit a closing separator after the last physical page.
+        if len(pages) == page_count + 1 and not pages[-1].strip():
+            pages.pop()
+        # Actual physical boundaries take precedence over incidental references
+        # to page numbers within the opinion. Only skip the textual-marker
+        # heuristic when every physical page has substantial body text.
+        if len(pages) == page_count and page_count > 0:
+            page_body_counts = [
+                sum(
+                    len("".join(line.split()))
+                    for line in page.splitlines()
+                    if not is_doc_common_header(line.strip())
+                    and not is_page_line(line.strip())
+                )
+                for page in pages
+            ]
+            if any(count == 0 for count in page_body_counts):
+                return True
+            if all(
+                count >= settings.CHARS_THRESHOLD_OCR_PER_PAGE
+                for count in page_body_counts
+            ):
+                return False
+
     lines = (ln.strip() for ln in content.splitlines())
     in_page = False
     other_content_chars_count = 0
@@ -252,12 +279,6 @@ def needs_ocr(content, page_count: int | None = None) -> bool:
             chars_in_line = len(cleaned_line)
             other_content_chars_count += chars_in_line
 
-    pages = []
-    if page_count is not None:
-        pages = content.split("\f")
-        # pdftotext can emit a closing separator after the last physical page.
-        if len(pages) == page_count + 1 and not pages[-1].strip():
-            pages.pop()
 
     if in_page and other_content_chars_count < settings.CHARS_THRESHOLD_OCR_PER_PAGE:
         # A footer on the last physical page can open a phantom next page.

@@ -1984,6 +1984,17 @@ class TestSqlCommenterMiddleware(TestCase):
 
 @override_settings(CHARS_THRESHOLD_OCR_PER_PAGE=50)
 class TestRecapUtils(SimpleTestCase):
+    def test_physical_pages_override_incidental_page_references(self):
+        body = "The court addresses the parties' arguments. " * 10
+        text = f"{body}\nThe record at page 14 is cited.\nPage 2\f{body}\f"
+        self.assertTrue(needs_ocr(text))
+        self.assertFalse(needs_ocr(text, page_count=2))
+
+    def test_physical_page_containing_only_filing_stamp(self):
+        body = "The court addresses the parties' arguments. " * 10
+        text = f"Case 2:10-cv-111 Filed 01/02/2020\nPage 1 of 2\f{body}\f"
+        self.assertTrue(needs_ocr(text, page_count=2))
+
     def test_needs_ocr_cacb_example(self):
         """Test needs_ocr function with multi-line headers from cacb example provided in issue #598
 
