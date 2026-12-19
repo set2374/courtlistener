@@ -176,17 +176,26 @@ async def review_published_amendment(item, text, digest, *, announced, editions)
     docket_pattern = "|".join(
         f"{year}-0*{number}" for year, number in sorted(dockets)
     )
-    successors = [
-        row async for row in Opinion.objects.filter(
-            cluster__docket__court_id="ca4",
-            cluster__docket__docket_number__regex=(
-                rf"(^|[,;][[:space:]]*)({docket_pattern})([[:space:]]*[,;]|$)"
-            ),
-            cluster__date_filed=amended,
-            main_version__isnull=True,
-        ).values_list(*WITNESS_FIELDS, "sha1", "local_path")[:2]
-    ]
-    if not successors and announced:
+    successors = []
+    distributor_candidates = False
+    async for row in Opinion.objects.filter(
+        cluster__docket__court_id="ca4",
+        cluster__docket__docket_number__regex=(
+            rf"(^|[,;][[:space:]]*)({docket_pattern})([[:space:]]*[,;]|$)"
+        ),
+        cluster__date_filed=amended,
+        main_version__isnull=True,
+    ).values_list(*WITNESS_FIELDS, "sha1", "local_path"):
+        govinfo = GOVINFO_ORIGINAL.fullmatch(row[0] or "")
+        if govinfo and docket_identity(govinfo["docket"]) in dockets:
+            # Independent distributor copies cannot establish the court's
+            # successor identity or authorize admission of a new edition.
+            distributor_candidates = True
+            continue
+        successors.append(row)
+        if len(successors) > 1:
+            break
+    if not successors and not distributor_candidates and announced:
         return False  # The native writer will store the amendment at its listed date.
     if len(successors) == 1:
         *witness, stored_digest, local_path = successors[0]

@@ -1,7 +1,7 @@
 from datetime import date
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from django.core.management.base import CommandError
 from juriscraper.lib.exceptions import InvalidDocumentError
@@ -107,7 +107,9 @@ class FourthCircuitEditionTests(IsolatedAsyncioTestCase):
                 patch.object(ca4_editions, "microservice", new_callable=AsyncMock) as extract,
             ):
                 query.return_value.values_list.return_value.__getitem__.return_value = rows(witnesses)
-                if witnesses == [visible]:
+                if not witnesses:
+                    self.assertFalse(await ca4_editions.verify_current_amendment(amended, "digest"))
+                elif witnesses == [visible]:
                     self.assertTrue(await ca4_editions.already_indexed(amended, b"%PDF-amended", "digest"))
                 else:
                     with self.assertRaisesRegex(InvalidDocumentError, "amended edition requires verification"):
@@ -121,6 +123,71 @@ class FourthCircuitEditionTests(IsolatedAsyncioTestCase):
                     sha1="digest",
                 )
                 extract.assert_not_awaited()
+
+    async def test_amendment_witness_is_unique_with_distributor_copies(self):
+        amended = date(2026, 12, 9)
+        text = COURT_TEXT.replace(
+            "The judgment is affirmed.",
+            "Amended: December 9, 2026\nThe judgment is affirmed.",
+        )
+        original = (OFFICIAL, COURT_TEXT, "Published", False, None, False, None)
+        direct = (
+            OFFICIAL.replace(".P.pdf", ".p.pdf"), text,
+            "Published", False, None, False, None, "digest", "pdf/amended.pdf",
+        )
+        distributor = (
+            GOVINFO, text, "Unpublished", True, amended, False, None,
+            "distributor-digest", "pdf/distributor.pdf",
+        )
+        sibling = (
+            GOVINFO.replace("25-00006", "25-00005"), *distributor[1:],
+        )
+
+        async def rows(witnesses):
+            for witness in witnesses:
+                yield witness
+
+        for candidates, accepted in (
+            ([distributor, sibling, direct], True),
+            ([distributor, sibling], False),
+            ([distributor, direct, direct], False),
+            ([distributor, (*direct[:-2], "different-digest", direct[-1])], False),
+            ([distributor, direct, ("https://example.org/other.pdf", *direct[1:])], False),
+        ):
+            with (
+                self.subTest(candidates=candidates),
+                patch.object(ca4_editions.Opinion.objects, "filter") as query,
+            ):
+                prior_query = MagicMock()
+                prior_query.filter.return_value = prior_query
+                prior_query.exclude.return_value = prior_query
+                prior_query.values_list.return_value.__getitem__.return_value = rows([original])
+                successor_query = Mock()
+                successor_query.values_list.return_value = rows(candidates)
+                query.side_effect = [prior_query, successor_query]
+                if accepted:
+                    self.assertTrue(await ca4_editions.review_published_amendment(
+                        ITEM, text, "digest", announced=False, editions=(FILED, amended)
+                    ))
+                else:
+                    with self.assertRaisesRegex(InvalidDocumentError, "stored successor"):
+                        await ca4_editions.review_published_amendment(
+                            ITEM, text, "digest", announced=False, editions=(FILED, amended)
+                        )
+
+        with patch.object(ca4_editions.Opinion.objects, "filter") as query:
+            prior_query = MagicMock()
+            prior_query.filter.return_value = prior_query
+            prior_query.exclude.return_value = prior_query
+            prior_query.values_list.return_value.__getitem__.return_value = rows([original])
+            successor_query = Mock()
+            successor_query.values_list.return_value = rows([distributor, sibling])
+            query.side_effect = [prior_query, successor_query]
+            notice = dict(ITEM, case_dates=amended)
+            with self.assertRaisesRegex(InvalidDocumentError, "stored successor"):
+                await ca4_editions.review_published_amendment(
+                    notice, text, "digest", announced=True, editions=(FILED, amended)
+                )
 
     async def test_admits_fresh_document_and_keeps_native_digest_check(self):
         self.assertFalse(await self.decide(ITEM, COURT_TEXT, []))

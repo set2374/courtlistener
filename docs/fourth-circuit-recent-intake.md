@@ -75,3 +75,24 @@ Root-Cause Review:
 - Fix strategy: Enforce the edition-lineage invariant in the covered helper. Bind printed dates and the complete docket set to the original archive before admitting a successor or treating a repointed link as an existing edition.
 - Regression test: The isolated EX131 fixture exercises the current court listing, both editions and the counterexamples above through the existing amendment helper.
 - Blast radius: The helper changes the Fourth Circuit decision to admit or recognize an edition. The prior exact file is the rollback target. Review output, public reader parity and source completeness provide the checks after the next sweep.
+
+## Distributor copies and exact publisher amendment identity
+
+Native-Code-First Review:
+
+- Need: Account for an older official listing that resolves to its exact stored amendment when the distributor also supplies the decision.
+- Search: Reviewed `cl/scrapers/ca4_editions.py`, `cl/scrapers/management/commands/cl_scrape_opinions.py`, and the installed Juriscraper official roster adapter, alongside the native original identity and source queries.
+- Native option: Reuse the printed docket and edition dates, unique archived prior, source URL, full original digest, and searchable successor witness.
+- Gap: The successor query currently counts same-day GovInfo records as competing direct court editions. The independent source copies can arrive after successful native admission.
+- Decision: Extend the existing amendment witness query to keep distributor candidates visible to the new-edition admission guard, and evaluate the existing exact direct-source successor against other direct or unrecognized source candidates.
+- Duplication check: This extends the existing decision helper and leaves native publication, citation, indexing, and duplicate handling in place.
+
+Root-Cause Review:
+
+- Symptom: The December 19 native sweep fails the Fourth Circuit's rolling roster on the older Dewberry link after the provider adds two GovInfo records.
+- Root cause: The source identity invariant in `cl/scrapers/ca4_editions.py` uses a broad caption-docket and date query that treats independent distributor records as alternative direct publisher successors.
+- Evidence: Both court URLs returned identical 355,917-byte PDFs with SHA-1 `5676df7e30809936f657d1fa47706034f0e09787`. A unique stored official amendment has that digest, date, and complete text. The separate GovInfo copies have different distribution digests and conflicting publication metadata.
+- Scope: The affected class is published direct-source amendment aliases with printed dates and an exact prior original. A distributor candidate cannot authorize a new direct edition, supply the direct proof, or excuse an ambiguous direct successor. Unrecognized and conflicting direct sources remain subject to the existing hold.
+- Fix strategy: Enforce the existing source identity invariant by excluding only caption-bound recognized GovInfo package candidates from the direct successor witness count, preserving their presence in the new-admission check.
+- Regression test: The unit test in `cl/scrapers/test_ca4_editions.py` and EX131 public roster replay fixture exercise the exact stored court successor with multiple distributor candidates, distributor-only and conflicting direct candidates, and the previous printed-date and original-identity counterexamples.
+- Blast radius: Single native source helper, no data mutation in the proof path. Activate the reviewed source under the existing locks and preserve the prior file for rollback.
