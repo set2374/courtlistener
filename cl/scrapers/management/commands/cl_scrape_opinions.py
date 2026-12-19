@@ -119,10 +119,11 @@ CA9_DECISION_URL = re.compile(
     r"(?P<docket>[0-9]{2}-[0-9]+)(?P<edition>_[A-Za-z0-9_-]+)?\.pdf"
 )
 CA9_DOCKET = re.compile(r"[0-9]{2}-[0-9]+")
+CA9_DOCKET_LIST = r"[0-9]{2}-[0-9]+(?:[ \t]*(?:&|,|and)[ \t]*[0-9]{2}-[0-9]+)*"
 CA9_CAPTION_DOCKETS = re.compile(
-    r"(?m)(?:^|[ \t]{2,})Nos?\.[ \t]+(?P<numbers>[0-9]{2}-[0-9]+"
-    r"(?:[ \t]*(?:&|,|and)[ \t]*[0-9]{2}-[0-9]+)*)"
+    rf"(?m)(?:^|[ \t]{{2,}})(?P<label>Nos?)\.[ \t]+(?P<numbers>{CA9_DOCKET_LIST})"
 )
+CA9_CONTINUATION_DOCKETS = re.compile(rf"{CA9_DOCKET_LIST}[ \t]*")
 CA9_COUNSEL = re.compile(
     r"(?ms)^[ \t]*COUNSEL[ \t]*\n(?P<entries>.{1,4000}?)"
     r"(?=^[ \t]*(?:OPINION|ORDER)[ \t]*$)"
@@ -155,11 +156,24 @@ def ca9_companion_urls(text, published, filed):
         raise InvalidDocumentError(
             "Ninth Circuit decision lacks its published filing date"
         )
-    docket_numbers = {
-        docket
-        for found in CA9_CAPTION_DOCKETS.finditer(caption)
-        for docket in CA9_DOCKET.findall(found["numbers"])
-    }
+    docket_numbers = set()
+    for found in CA9_CAPTION_DOCKETS.finditer(caption):
+        docket_numbers.update(CA9_DOCKET.findall(found["numbers"]))
+        if found["label"] != "Nos":
+            continue
+        line_end = caption.find("\n", found.end())
+        if line_end < 0 or caption[found.end():line_end].strip():
+            continue
+        # A plural caption can continue in the same right-hand docket column.
+        # Require adjacent, aligned lines containing only appellate docket numbers.
+        column = found.start("numbers") - caption.rfind("\n", 0, found.start("numbers")) - 1
+        for line in caption[line_end + 1:].splitlines():
+            if not line[column - 2:column].isspace():
+                break
+            continuation = CA9_CONTINUATION_DOCKETS.fullmatch(line[column:])
+            if not continuation:
+                break
+            docket_numbers.update(CA9_DOCKET.findall(continuation[0]))
     if published["docket"] not in docket_numbers:
         raise InvalidDocumentError("Ninth Circuit decision lacks its published appellate docket")
     if published["edition"]:
