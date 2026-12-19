@@ -1,7 +1,9 @@
 """Ninth Circuit appellate docket columns in native PDF text."""
 
 from datetime import date
-from unittest import TestCase
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import patch
 
 from juriscraper.lib.exceptions import InvalidDocumentError
 
@@ -47,3 +49,26 @@ class AlignedCaptionDocketTest(TestCase):
     def test_body_docket_is_not_a_companion(self):
         with self.assertRaises(InvalidDocumentError):
             self.urls(self.title, docket="99-9999")
+
+
+class CatalogueWorkerDispatchTest(IsolatedAsyncioTestCase):
+    async def test_catalogue_variants_use_the_inherited_worker_extractor(self):
+        prefix = "juriscraper.opinions.united_states.federal_appellate."
+        for listing, extraction in (
+            ("ca9_catalogue_p", "ca9_p"),
+            ("ca9_catalogue_u", "ca9_u"),
+            ("ca9_p", "ca9_p"),
+            ("ca10", "ca10"),
+        ):
+            with (
+                self.subTest(listing=listing),
+                patch.object(scraper.extract_opinion_content, "delay") as queued,
+            ):
+                site = SimpleNamespace(court_id=prefix + listing)
+                await scraper.Command.queue_opinion_extraction(123, site, True)
+                queued.assert_called_once_with(
+                    123,
+                    ocr_available=True,
+                    juriscraper_module=prefix + extraction,
+                    percolate_opinion=True,
+                )

@@ -113,6 +113,11 @@ CA9_SOURCES = frozenset(
     f"juriscraper.opinions.united_states.federal_appellate.ca9_{suffix}"
     for suffix in ("p", "u", "catalogue_p", "catalogue_u")
 )
+CA9_CATALOGUE_EXTRACTION_MODULES = {
+    f"juriscraper.opinions.united_states.federal_appellate.ca9_catalogue_{suffix}":
+    f"juriscraper.opinions.united_states.federal_appellate.ca9_{suffix}"
+    for suffix in ("p", "u")
+}
 CA9_DECISION_URL = re.compile(
     r"https://cdn\.ca9\.uscourts\.gov/datastore/(?P<stream>opinions|memoranda)/"
     r"(?P<day>[0-9]{4}/[0-9]{2}/[0-9]{2})/"
@@ -2042,10 +2047,15 @@ class Command(ScraperCommand):
         if getattr(site, "assess_pdf_text_density", False):
             extraction_options["assess_pdf_text_density"] = True
 
+        # The catalogue variants inherit the installed worker's native metadata
+        # extraction methods; only their source-list discovery differs.
+        extraction_module = CA9_CATALOGUE_EXTRACTION_MODULES.get(
+            site.court_id, site.court_id
+        )
         await sync_to_async(extract_opinion_content.delay)(
             opinion_id,
             ocr_available=ocr_available,
-            juriscraper_module=site.court_id,
+            juriscraper_module=extraction_module,
             percolate_opinion=True,
             **extraction_options,
         )
