@@ -61,6 +61,27 @@ def restore_originals(candidates, bucket, *, deadline):
             "candidate_count": len(candidates), "counts": counts, "open": unresolved}
 
 
+def verified_version_lineage(pk, cluster_id, path, parent, parent_cluster,
+                             parent_version, parent_path):
+    """Verify a same-cluster, acyclic native edition chain without altering it."""
+    seen = {pk}
+    while parent is not None:
+        if parent in seen or parent_cluster != cluster_id or (
+                path is not None and parent_path == path):
+            return False
+        seen.add(parent)
+        if parent_version is None:
+            return True
+        parent = parent_version
+        reference = Opinion.objects.filter(pk=parent).values_list(
+            "cluster_id", "main_version_id", "local_path",
+        ).first()
+        if not isinstance(reference, tuple) or len(reference) != 3:
+            return False
+        parent_cluster, parent_version, parent_path = reference
+    return True
+
+
 def verified_original_references(opinion_id, path, digest):
     references = list(Opinion.objects.filter(local_path=path).values_list(
         "pk", "sha1", "cluster__blocked", "cluster__date_blocked",
@@ -81,9 +102,9 @@ def verified_original_references(opinion_id, path, digest):
         if docket_blocked and not (ClusterSources.COURT_WEBSITE in source
                                    or ClusterSources.RECAP in source):
             return "held", [], {}
-        if main_version is not None and (
-            parent_cluster != cluster_id or parent_version is not None
-            or parent_path == path
+        if main_version is not None and not verified_version_lineage(
+            pk, cluster_id, path, main_version, parent_cluster,
+            parent_version, parent_path,
         ):
             return "held", [], {}
         originals.append(ArchiveOriginal(pk, digest, path, None, date_blocked))
@@ -171,8 +192,10 @@ def restore_distinct_original(s3, bucket, opinion_id, path, digest, *, is_html):
         cluster = row.cluster
         if (cluster.blocked != (cluster.date_blocked is not None)
                 or cluster.docket.blocked or cluster.docket.date_blocked is not None
-                or (row.main_version_id is not None and (
-                    row.main_version.cluster_id != row.cluster_id or row.main_version.main_version_id is not None
+                or (row.main_version_id is not None and not verified_version_lineage(
+                    row.pk, row.cluster_id, None, row.main_version_id,
+                    row.main_version.cluster_id, row.main_version.main_version_id,
+                    row.main_version.local_path.name,
                 ))):
             return "held"
     field = target.local_path.field

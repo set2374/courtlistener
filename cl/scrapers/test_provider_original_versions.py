@@ -77,7 +77,6 @@ class ProviderVersionOriginalTest(TestCase):
     def test_ambiguous_lineage_or_restricted_docket_is_held(self):
         cases = [
             self.reference(parent_cluster=11),
-            self.reference(parent_version=23),
             self.reference(parent_path=self.path),
             self.reference(docket_blocked=True),
             self.reference(docket_date=date(2020, 1, 1)),
@@ -121,6 +120,29 @@ class ProviderVersionOriginalTest(TestCase):
         ]
         self.assertEqual(self.restore(), "identity_unverified")
         self.assertFalse(self.storage.exists(self.path))
+
+    def test_distinct_original_in_verified_version_chain(self):
+        self.filter.return_value.values_list.return_value = [
+            self.reference(parent_version=23),
+        ]
+        with mock.patch.object(recovery.Opinion.objects, "filter") as rows:
+            rows.return_value.values_list.side_effect = lambda *fields: (
+                [self.reference(parent_version=23)] if len(fields) == 12
+                else mock.Mock(first=mock.Mock(return_value=(10, None, "terminal.pdf")))
+            )
+            with mock.patch.object(recovery.OpinionScraper, "stored_archive_digest_matches", return_value=True):
+                self.assertEqual(self.restore(), "restored")
+        with self.storage.open(self.path) as original:
+            self.assertEqual(original.read(), self.content)
+
+    def test_version_lineage_rejects_cycles_missing_terminal_and_shared_target(self):
+        for record in (None, (11, None, "terminal.pdf"),
+                       (10, 21, "terminal.pdf"), (10, None, self.path)):
+            with self.subTest(record=record), mock.patch.object(recovery.Opinion.objects, "filter") as rows:
+                rows.return_value.values_list.return_value.first.return_value = record
+                self.assertFalse(recovery.verified_version_lineage(
+                    21, 10, self.path, 22, 10, 23, self.parent_path,
+                ))
 
     def test_wrong_publisher_digest_is_not_restored(self):
         self.s3.get_object.side_effect = lambda **kwargs: {

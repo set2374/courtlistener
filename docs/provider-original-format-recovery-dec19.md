@@ -36,3 +36,22 @@ invalid prefixed PDF, and the existing historical, alias and source guard cases.
 - Fix strategy: route current merged sources through the source-native strict federal identity check and verified prefixed PDFs through the existing guarded original storage, preserving every byte.
 - Regression test: isolated unit test coverage in cl/scrapers/test_provider_original_versions.py test_current_merged_federal_original_uses_exact_source_identity, test_current_prefixed_public_original_uses_native_pdf_validation, test_current_prefixed_original_refuses_invalid_native_pdf and test_merged_federal_source_preserves_versioned_original; all 19 tests passed on EX131.
 - Blast radius: public original restoration command only, with no source text, identity, vector, index or promoted watermark mutation. Restore the previous exact source revision if activation verification fails.
+
+## Native-Code-First Review:
+
+- Need: preserve the exact archived originals for all public editions of a valid native version chain.
+- Search: cl/scrapers/management/commands/cl_restore_provider_originals.py, cl/scrapers/test_provider_original_versions.py, installed /opt/courtlistener/cl/search/models.py and the existing Library phase2_delta_db.py native terminal-version reconciliation SQL.
+- Native option: existing native Opinion.main_version relationship, existing Django QuerySet lookup and guarded original storage, with native same-cluster and terminal identity semantics.
+- Gap: the original guard treated any intermediate version parent as ambiguous despite the existing acyclic same-cluster native chain.
+- Decision: extend the existing original reference check to validate the native lineage without altering its edges; retain the exact source path and digest guards.
+- Duplication check: no alternate version linker or original loader is added.
+
+## Root-Cause Review:
+
+- Symptom: four archived NY originals with exact provider bytes were held after their direct parents themselves became historical editions.
+- Root cause: the native original-storage identity predicate required a direct terminal parent, while the native version reconciliation preserves valid existing multi-edition chains.
+- Evidence: four public exact archive object SHA-1 matches, actual native same-cluster parent links, current terminal version reconciliation receipt, and EX131 isolated recovery suite.
+- Scope: acyclic same-cluster native version lineage with a distinct target original path. Cross-cluster links, cycles, missing parents and shared original paths still require review.
+- Fix strategy: validate the existing source version lineage to its terminal without mutating the relationship, and keep original storage and revalidation unchanged.
+- Regression test: isolated unit test coverage in cl/scrapers/test_provider_original_versions.py including test_distinct_original_in_verified_version_chain and test_version_lineage_rejects_cycles_missing_terminal_and_shared_target; all 21 source tests passed on EX131.
+- Blast radius: the isolated original storage guard only; preserve original files, version relationships, source text, index and promoted watermarks; revert to the previous source revision on activation failure.
