@@ -96,8 +96,8 @@ def verified_federal_source_original(path, originals, *, docket_index_flagged=Fa
     if OpinionScraper.is_federal_archive_original(path, originals):
         return True
     # The native current-edition helper requires the cluster to have RECAP as
-    # its sole source. Historical originals can survive a source merge while
-    # retaining the exact federal docket and original path.
+    # its sole source. A public original can survive a source merge, including
+    # on the current edition, while retaining the exact federal docket and path.
     if len(originals) != 1:
         return False
     match = re.fullmatch(
@@ -111,10 +111,10 @@ def verified_federal_source_original(path, originals, *, docket_index_flagged=Fa
         return False
     docket = opinion.cluster.docket
     source = opinion.cluster.source
-    merged_version = opinion.main_version_id is not None and source != ClusterSources.RECAP
+    merged_source = source != ClusterSources.RECAP
     flagged_docket = docket_index_flagged and docket.blocked and docket.date_blocked is not None
     bankruptcy = docket.court.jurisdiction == Court.FEDERAL_BANKRUPTCY
-    if (not (merged_version or flagged_docket or bankruptcy) or ClusterSources.RECAP not in source
+    if (not (merged_source or flagged_docket or bankruptcy) or ClusterSources.RECAP not in source
             or docket.court.jurisdiction not in (Court.FEDERAL_DISTRICT, Court.FEDERAL_BANKRUPTCY)
             or not re.fullmatch(r"[1-9][0-9]*", docket.pacer_case_id or "")):
         return False
@@ -232,6 +232,10 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
         return status
     versioned = any(parent is not None for parent, _, _, _ in versions.values())
     docket_index_flagged = any(blocked for _, blocked, _, _ in versions.values())
+    merged_federal_archive = is_federal_archive and any(
+        ClusterSources.RECAP in source and source != ClusterSources.RECAP
+        for _, _, _, source in versions.values()
+    )
     bankruptcy_archive = is_federal_archive and Opinion.objects.filter(
         pk=opinion_id, cluster__docket__court__jurisdiction=Court.FEDERAL_BANKRUPTCY,
     ).exists()
@@ -239,7 +243,7 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
              else OpinionScraper.archive_original_byte_limit(path))
     try:
         if is_federal_archive:
-            if versioned or docket_index_flagged or bankruptcy_archive:
+            if versioned or docket_index_flagged or bankruptcy_archive or merged_federal_archive:
                 if not verified_federal_source_original(path, originals, docket_index_flagged=docket_index_flagged):
                     return "native_guard_refused"
             else:
@@ -251,7 +255,7 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
                 else:
                     header = stored.read(ARCHIVE_PDF_HEADER_BYTES)
                     matches_header = OpinionScraper.archive_pdf_header_matches(originals, header)
-                    if not matches_header and versioned and 0 < header.find(b"%PDF-"):
+                    if not matches_header and 0 < header.find(b"%PDF-"):
                         content = header + stored.read(limit + 1 - len(header))
                         matches_header = (len(content) <= limit and sha1(content) == digest
                                           and verified_prefixed_pdf(content))
@@ -275,19 +279,31 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
         return "storage_failed"
 
     try:
-        if is_html or versioned or docket_index_flagged or bankruptcy_archive:
-            # Historical versions retain their own exact original path and bytes.
-            # The active-edition archive helper requires current opinion rows;
-            # reuse its header, size and digest checks with the HTML path's
-            # existing guarded storage operation for a verified version.
+        guarded_storage = (
+            is_html or versioned or docket_index_flagged or bankruptcy_archive
+            or merged_federal_archive
+        )
+        prefixed_current = False
+        if (
+            not guarded_storage
+            and 0 < content[:ARCHIVE_PDF_HEADER_BYTES].find(b"%PDF-")
+            and not OpinionScraper.archive_pdf_header_matches(originals, content)
+        ):
+            if sha1(content) != digest or not verified_prefixed_pdf(content):
+                return "native_guard_refused"
+            prefixed_current = True
+        if guarded_storage or prefixed_current:
+            # Current merged federal originals and valid prefixed PDFs retain
+            # their exact original bytes through the same guarded storage path
+            # used for historical versions.
             matches_header = (
                 get_extension(content) == ".html" if is_html
                 else OpinionScraper.archive_pdf_header_matches(originals, content)
             )
             if sha1(content) != digest:
                 return "native_guard_refused"
-            if not matches_header and versioned and not is_html:
-                matches_header = verified_prefixed_pdf(content)
+            if not matches_header and not is_html:
+                matches_header = prefixed_current or verified_prefixed_pdf(content)
             if not matches_header:
                 return "native_guard_refused"
             status, refreshed, refreshed_versions = verified_original_references(opinion_id, path, digest)
