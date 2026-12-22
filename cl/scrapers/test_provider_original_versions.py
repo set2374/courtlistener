@@ -74,6 +74,112 @@ class ProviderVersionOriginalTest(TestCase):
             self.assertEqual(parent.read(), b"%PDF-current")
         self.s3.get_object.assert_called_once_with(Bucket="fixture", Key=self.path)
 
+    def stored_cross_cluster_pair(self, *, is_html=False):
+        from django.core.files.base import ContentFile
+
+        if is_html:
+            self.path = "html/2026/12/14/provider.html"
+            self.parent_path = "html/2026/12/14/canonical.html"
+            self.content = b"<html><body>Provider edition</body></html>"
+            parent_content = b"<html><body>Canonical edition</body></html>"
+        else:
+            parent_content = b"%PDF-1.4\ncanonical edition\n%%EOF\n"
+        self.digest = sha1(self.content).hexdigest()
+        parent_digest = sha1(parent_content).hexdigest()
+        def cluster():
+            return SimpleNamespace(
+                case_name="Public v. Example", date_filed=date(2026, 12, 14),
+                source="C", blocked=True, date_blocked=date(2026, 12, 14),
+                docket=SimpleNamespace(court_id="colo", docket_number="26SA100",
+                                       blocked=False, date_blocked=None),
+            )
+        parent = SimpleNamespace(
+            pk=22, sha1=parent_digest, cluster_id=11, cluster=cluster(),
+            main_version_id=None, main_version=None, type="010combined",
+            local_path=SimpleNamespace(name=self.parent_path),
+        )
+        target = SimpleNamespace(
+            pk=21, sha1=self.digest, cluster_id=10, cluster=cluster(),
+            main_version_id=22, main_version=parent, type="010combined",
+            local_path=SimpleNamespace(name=self.path),
+        )
+        alias_rows, parent_rows = mock.Mock(), mock.Mock()
+        alias_rows.values_list.return_value = [self.reference(
+            parent_cluster=11, blocked=True, blocked_at=date(2026, 12, 14), source="C",
+        )]
+        alias_rows.select_related.return_value = [target]
+        parent_rows.values_list.return_value = [self.reference(
+            pk=22, parent=None, cluster=11, digest=parent_digest,
+            blocked=True, blocked_at=date(2026, 12, 14), source="C",
+        )]
+        self.filter.side_effect = lambda **kwargs: (
+            alias_rows if kwargs["local_path"] == self.path else parent_rows
+        )
+        self.storage.save(self.path, ContentFile(self.content))
+        self.storage.save(self.parent_path, ContentFile(parent_content))
+        return target, parent, alias_rows, parent_content
+
+    def test_existing_cross_cluster_public_original_is_verified_without_writing(self):
+        target, parent, _, parent_content = self.stored_cross_cluster_pair()
+        def matches(path, digest, **kwargs):
+            with self.storage.open(path, "rb") as original:
+                return sha1(original.read()).hexdigest() == digest
+        with (mock.patch.object(recovery.OpinionScraper, "stored_archive_digest_matches",
+                               side_effect=matches),
+              mock.patch.object(recovery.RECAPDocument.objects, "filter") as recap,
+              mock.patch.object(self.storage, "save", wraps=self.storage.save) as write):
+            recap.return_value.exists.return_value = False
+            self.assertEqual(self.restore(verify_only=True), "already_present")
+            self.assertEqual(self.restore(), "already_present")
+            write.assert_not_called()
+        self.s3.get_object.assert_not_called()
+        self.assertEqual(target.main_version_id, parent.pk)
+        with self.storage.open(self.path, "rb") as stored:
+            self.assertEqual(stored.read(), self.content)
+        with self.storage.open(self.parent_path, "rb") as stored:
+            self.assertEqual(stored.read(), parent_content)
+
+    def test_existing_html_alias_requires_matching_identity_and_exact_both_originals(self):
+        target, parent, rows, parent_content = self.stored_cross_cluster_pair(is_html=True)
+        def matches(path, digest, **kwargs):
+            with self.storage.open(path, "rb") as original:
+                return sha1(original.read()).hexdigest() == digest
+        with (mock.patch.object(recovery, "get_extension", return_value=".html"),
+              mock.patch.object(recovery.OpinionScraper, "stored_archive_digest_matches",
+                               side_effect=matches),
+              mock.patch.object(recovery.RECAPDocument.objects, "filter") as recap):
+            recap.return_value.exists.return_value = False
+            self.assertEqual(self.restore(verify_only=True), "already_present")
+            for obj, attr, bad in (
+                (parent.cluster.docket, "court_id", "ohio"),
+                (parent.cluster.docket, "docket_number", "26SA999"),
+                (parent.cluster, "case_name", "Different v. Example"),
+                (parent.cluster, "date_filed", date(2026, 12, 15)),
+                (parent, "main_version_id", 23),
+                (target.cluster, "date_blocked", None),
+                (target, "type", "020lead"),
+                (parent.local_path, "name", self.path),
+            ):
+                with self.subTest(attribute=attr), mock.patch.object(obj, attr, bad):
+                    self.assertEqual(self.restore(), "held")
+            rows.select_related.return_value = [target, parent]
+            self.assertEqual(self.restore(), "held")
+            rows.select_related.return_value = [target]
+            recap.return_value.exists.return_value = True
+            self.assertEqual(self.restore(), "held")
+            recap.return_value.exists.return_value = False
+            from django.core.files.base import ContentFile
+            self.storage.delete(self.parent_path)
+            self.storage.save(self.parent_path, ContentFile(b"<html>Wrong parent</html>"))
+            self.assertEqual(self.restore(), "held")
+            self.storage.delete(self.parent_path)
+            self.storage.save(self.parent_path, ContentFile(parent_content))
+            self.storage.delete(self.path)
+            self.assertEqual(self.restore(), "held")
+            self.storage.save(self.path, ContentFile(b"<html>Wrong alias</html>"))
+            self.assertEqual(self.restore(), "held")
+        self.s3.get_object.assert_not_called()
+
     def test_ambiguous_lineage_or_restricted_docket_is_held(self):
         cases = [
             self.reference(parent_cluster=11),

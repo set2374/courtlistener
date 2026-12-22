@@ -234,6 +234,62 @@ def restore_distinct_original(s3, bucket, opinion_id, path, digest, *, is_html):
     return "restored" if updated == 1 else "identity_unverified"
 
 
+
+def stored_original_matches(path, digest, originals, *, is_html, limit):
+    with default_storage.open(path, "rb") as stored:
+        if is_html:
+            matches_header = get_extension(stored.read(limit + 1)) == ".html"
+        else:
+            header = stored.read(ARCHIVE_PDF_HEADER_BYTES)
+            matches_header = OpinionScraper.archive_pdf_header_matches(originals, header)
+            if not matches_header and 0 < header.find(b"%PDF-"):
+                content = header + stored.read(limit + 1 - len(header))
+                matches_header = (len(content) <= limit and sha1(content) == digest
+                                  and verified_prefixed_pdf(content))
+    return matches_header and OpinionScraper.stored_archive_digest_matches(
+        path, digest, limit=limit,
+    )
+
+
+def verified_existing_cross_cluster_original(opinion_id, path, digest, *, is_html):
+    """Verify two stored public editions without treating the alias as a writeable lineage."""
+    if not default_storage.exists(path):
+        return False
+    references = list(Opinion.objects.filter(local_path=path).select_related(
+        "cluster__docket", "main_version__cluster__docket",
+    )[:2])
+    if len(references) != 1:
+        return False
+    target = references[0]
+    parent = target.main_version
+    if (target.pk != opinion_id or target.sha1 != digest or parent is None
+            or target.cluster_id == parent.cluster_id or parent.main_version_id is not None
+            or target.type != parent.type):
+        return False
+    cluster, prior = target.cluster, parent.cluster
+    docket, prior_docket = cluster.docket, prior.docket
+    parent_path = parent.local_path.name
+    if (not parent_path or parent_path == path
+            or not cluster.case_name or cluster.case_name != prior.case_name
+            or cluster.date_filed is None or cluster.date_filed != prior.date_filed
+            or not docket.docket_number or docket.docket_number != prior_docket.docket_number
+            or docket.court_id != prior_docket.court_id
+            or ClusterSources.COURT_WEBSITE not in cluster.source
+            or ClusterSources.COURT_WEBSITE not in prior.source
+            or cluster.blocked != (cluster.date_blocked is not None)
+            or docket.blocked != (docket.date_blocked is not None)
+            or RECAPDocument.objects.filter(filepath_local__in=(path, parent_path)).exists()):
+        return False
+    # A terminal parent must independently pass the ordinary storage-only guard.
+    if restore_candidate(None, None, parent.pk, parent_path, parent.sha1,
+                         verify_only=True) != "already_present":
+        return False
+    limit = (OpinionScraper.archive_original_byte_limit(path) if is_html
+             else LARGE_ARCHIVE_WITNESS_MAX_BYTES)
+    originals = [ArchiveOriginal(target.pk, digest, path, None, cluster.date_blocked)]
+    return stored_original_matches(path, digest, originals, is_html=is_html, limit=limit)
+
+
 def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False):
     is_federal_archive = path.startswith("recap/")
     is_html = bool(re.fullmatch(r"html/[0-9]{4}/[0-9]{2}/[0-9]{2}/[^/\\\x00-\x1f]+[.]html", path, re.I))
@@ -244,6 +300,14 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
         return "unverified_digest"
     status, originals, versions = verified_original_references(opinion_id, path, digest)
     if status:
+        if status == "held" and (is_html or is_pdf):
+            try:
+                if verified_existing_cross_cluster_original(
+                    opinion_id, path, digest, is_html=is_html,
+                ):
+                    return "already_present"
+            except (InvalidDocumentError, OSError):
+                return status
         if (status == "identity_unverified" and not verify_only and (is_html or is_pdf)
                 and default_storage.exists(path)):
             try:
@@ -272,17 +336,7 @@ def restore_candidate(s3, bucket, opinion_id, path, digest, *, verify_only=False
             else:
                 OpinionScraper.check_archive_original_paths(originals, digest)
         if default_storage.exists(path):
-            with default_storage.open(path, "rb") as stored:
-                if is_html:
-                    matches_header = get_extension(stored.read(limit + 1)) == ".html"
-                else:
-                    header = stored.read(ARCHIVE_PDF_HEADER_BYTES)
-                    matches_header = OpinionScraper.archive_pdf_header_matches(originals, header)
-                    if not matches_header and 0 < header.find(b"%PDF-"):
-                        content = header + stored.read(limit + 1 - len(header))
-                        matches_header = (len(content) <= limit and sha1(content) == digest
-                                          and verified_prefixed_pdf(content))
-            if matches_header and OpinionScraper.stored_archive_digest_matches(path, digest, limit=limit):
+            if stored_original_matches(path, digest, originals, is_html=is_html, limit=limit):
                 return "already_present"
             return "existing_digest_mismatch"
         if verify_only:
