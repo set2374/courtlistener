@@ -196,7 +196,9 @@ def ca9_decision_text(text):
     # The court may correct its list of appearances without reissuing the decision.
     # Keep the rest of the rendering, including the summary and every opinion.
     text = CA9_COUNSEL.sub("COUNSEL\n", text, count=1)
-    return " ".join(unicodedata.normalize("NFKC", text).split())
+    # PDF text extraction splits words differently when the court re-renders the
+    # same decision, so whitespace carries no meaning here; every other character does.
+    return "".join(unicodedata.normalize("NFKC", text).split())
 
 
 def read_edition_receipt(path):
@@ -1027,9 +1029,9 @@ class Command(ScraperCommand):
                 else:
                     deferred_downloads.append((i, item))
                     logger.info("Publisher original queued after disconnect: %s", url)
-            except (BadContentError, InvalidDocumentError):
+            except (BadContentError, InvalidDocumentError) as exc:
                 logger.warning(
-                    "Invalid publisher document: %s", item["download_urls"]
+                    "Invalid publisher document: %s (%s)", item["download_urls"], exc
                 )
                 # do not update site hash to ensure a retry on the next scrape
                 update_site_hash = False
