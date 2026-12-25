@@ -72,3 +72,22 @@ class CatalogueWorkerDispatchTest(IsolatedAsyncioTestCase):
                     juriscraper_module=prefix + extraction,
                     percolate_opinion=True,
                 )
+
+
+class DecisionTextComparisonTest(TestCase):
+    # 24-1011 (filed Dec 18, 2026): the court re-posted the same decision; extraction split six words.
+    stored = "MEMORANDUM The district court did not abuse its discretion. AFFIRMED."
+    rerendered = "MEMORANDUM The dis trict court did not ab use its discre tion. AFFIRMED."
+
+    def test_rerendered_word_splits_compare_equal(self):
+        self.assertEqual(
+            scraper.ca9_decision_text(self.stored),
+            scraper.ca9_decision_text(self.rerendered),
+        )
+
+    def test_changed_words_still_require_edition_verification(self):
+        # 26-8113 (Dec 2026): a corrected order adds a word; that is a different edition.
+        self.assertNotEqual(
+            scraper.ca9_decision_text("The motion granted."),
+            scraper.ca9_decision_text("The motion is granted."),
+        )
